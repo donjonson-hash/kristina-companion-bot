@@ -1,14 +1,26 @@
-"""Standalone SFW Soft-Flirt (18+) AI Companion Bot powered by kristina-brain-core + Lava.top."""
+"""Standalone SFW Soft-Flirt (18+) AI Companion Bot: 100% wired BrainEngine v1.5.2 + ElevenLabs (redirects fixed) + Dual-Model Appraisal + Pacing + Sleep Consolidation."""
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import io
+import json
 import logging
 import os
-from collections import deque
+import sqlite3
+import tempfile
+import threading
+import time
+from dataclasses import is_dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
 
 import httpx
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -18,6 +30,13 @@ from telegram.ext import (
     filters,
 )
 
+from kristina_brain import (
+    AI_COMPANION_PACK,
+    AsyncSQLiteStateStore,
+    BrainEngine,
+    HTTPXChatCompletionsProvider,
+    PersonaProfile,
+)
 from kristina_sfw_billing import (
     AGE_GATE_TEXT,
     LANDING_URL,
@@ -29,51 +48,413 @@ from kristina_sfw_billing import (
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger("kristina_companion")
 
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
 TELEGRAM_TOKEN = os.getenv("COMPANION_TELEGRAM_TOKEN", "")
-LLM_API_URL = os.getenv("LLM_API_URL", "https://api.openai.com/v1/chat/completions")
+LLM_API_URL = os.getenv("LLM_API_URL", "https://openrouter.ai/api/v1/chat/completions")
 LLM_API_KEY = os.getenv("LLM_API_KEY", "")
-LLM_MODEL = os.getenv("LLM_MODEL", "gpt-4o-mini")
-HISTORY_MAX_TURNS = int(os.getenv("HISTORY_MAX_TURNS", "16"))
+LLM_MODEL = os.getenv("LLM_MODEL", "google/gemini-3.8-flash")
+APPRAISAL_LLM_MODEL = os.getenv("APPRAISAL_LLM_MODEL", "openai/gpt-4o-mini")
+HISTORY_MAX_TURNS = int(os.getenv("HISTORY_MAX_TURNS", "20"))
+BRAIN_STATE_DB = os.getenv("COMPANION_BRAIN_DB", str(DATA_DIR / "companion_brain_state.db"))
+CHAT_HISTORY_DB = os.getenv("COMPANION_HISTORY_DB", str(DATA_DIR / "companion_history.db"))
+TTS_FEATURE_ENABLED = os.getenv("TTS_FEATURE_ENABLED", "0") == "1"
+TTS_VOICE = os.getenv("COMPANION_TTS_VOICE", "ru-RU-SvetlanaNeural")
+ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
+ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL")
+ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_v3")
+ELEVENLABS_BASE_URL = os.getenv("ELEVENLABS_BASE_URL", "https://api.elevenlabs.io").rstrip("/")
+PROACTIVE_INTERVAL_SECONDS = int(os.getenv("PROACTIVE_INTERVAL_SECONDS", "1800"))
 
 STORE = EntitlementStore()
-USER_HISTORY: dict[int, deque[dict[str, str]]] = {}
-
-# Optional Brain Kristina Core hook (graceful fallback if running locally without brain-core)
-try:
-    from kristina_brain.packs import get_pack  # type: ignore
-
-    COMPANION_PACK = get_pack("ai_companion")
-    logger.info("Loaded kristina-brain-core pack: ai_companion")
-except Exception as exc:
-    COMPANION_PACK = None
-    logger.info("Running without kristina-brain-core pack (%s)", exc)
+BRAIN_ENGINE: BrainEngine | None = None
+PROACTIVE_TASK: asyncio.Task[None] | None = None
 
 
-async def generate_reply(user_id: int, text: str) -> str:
-    if not LLM_API_KEY:
-        return "Я на связи ✨ Осталось добавить LLM_API_KEY в .env, чтобы я могла отвечать по-настоящему."
+class PersistentChatHistory:
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tg_user_id INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_msg_user ON messages(tg_user_id, id);
+                CREATE TABLE IF NOT EXISTS user_prefs (
+                    tg_user_id INTEGER PRIMARY KEY,
+                    tts_enabled INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
 
-    history = USER_HISTORY.setdefault(user_id, deque(maxlen=HISTORY_MAX_TURNS))
-    history.append({"role": "user", "content": text})
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        return conn
 
-    system_prompt = SFW_FLIRT_SYSTEM_PROMPT
-    if COMPANION_PACK is not None:
-        system_prompt += f"\n\n[Brain Core Scope: {hash_telegram_user(user_id)}]"
+    def append(self, tg_user_id: int, role: str, content: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO messages (tg_user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+                (tg_user_id, role, content, now),
+            )
 
-    messages = [{"role": "system", "content": system_prompt}, *list(history)]
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    def recent(self, tg_user_id: int, limit: int = HISTORY_MAX_TURNS) -> list[dict[str, str]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT role, content FROM messages WHERE tg_user_id = ? ORDER BY id DESC LIMIT ?",
+                (tg_user_id, limit),
+            ).fetchall()
+        return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
+
+    def clear(self, tg_user_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM messages WHERE tg_user_id = ?", (tg_user_id,))
+
+    def is_tts_enabled(self, tg_user_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT tts_enabled FROM user_prefs WHERE tg_user_id = ?", (tg_user_id,)).fetchone()
+            return bool(row and row["tts_enabled"] == 1)
+
+    def set_tts_enabled(self, tg_user_id: int, enabled: bool) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "INSERT INTO user_prefs (tg_user_id, tts_enabled) VALUES (?, ?) "
+                "ON CONFLICT(tg_user_id) DO UPDATE SET tts_enabled = excluded.tts_enabled",
+                (tg_user_id, 1 if enabled else 0),
+            )
+
+
+HISTORY = PersistentChatHistory(CHAT_HISTORY_DB)
+
+
+def _derive_base_url(completions_url: str) -> str:
+    url = completions_url.rstrip("/")
+    for suffix in ("/chat/completions", "/completions"):
+        if url.endswith(suffix):
+            return url[: -len(suffix)]
+    return url
+
+
+def _build_companion_profile() -> PersonaProfile:
+    if isinstance(AI_COMPANION_PACK, PersonaProfile) and is_dataclass(AI_COMPANION_PACK):
+        return replace(
+            AI_COMPANION_PACK,
+            persona_id="kristina_affection",
+            display_name="Кристина",
+            persona_system_prompt=SFW_FLIRT_SYSTEM_PROMPT,
+            enable_slow_modes_in_decisions=True,
+        )
+    return PersonaProfile(
+        persona_id="kristina_affection",
+        display_name="Кристина",
+        persona_system_prompt=SFW_FLIRT_SYSTEM_PROMPT,
+        enable_slow_modes_in_decisions=True,
+    )
+
+
+def _format_brain_context(ingest_res: dict[str, Any] | None, world_ctx: dict[str, Any] | None) -> str:
+    parts: list[str] = []
+    if isinstance(ingest_res, dict):
+        appraisal = ingest_res.get("appraisal")
+        if isinstance(appraisal, dict):
+            reaction = appraisal.get("reaction")
+            topic = appraisal.get("topic")
+            reflection = appraisal.get("reflection")
+            if reaction or topic:
+                parts.append(f"Отклик на реплику: {reaction or 'warmth'} (тема: {topic or 'диалог'})")
+            if reflection:
+                parts.append(f"Внутренняя мысль Кристины: {reflection}")
+
+        fast = ingest_res.get("fast_state")
+        if isinstance(fast, dict):
+            mood_desc = fast.get("mood_description")
+            dom_emo = fast.get("dominant_emotion")
+            dom_val = fast.get("dominant_value")
+            if mood_desc:
+                parts.append(f"Текущее настроение: {mood_desc}")
+            elif dom_emo:
+                parts.append(f"Доминирующая эмоция: {dom_emo} ({dom_val})")
+            state_axes = fast.get("state")
+            if isinstance(state_axes, dict) and state_axes:
+                top_axes = sorted(
+                    ((k, v) for k, v in state_axes.items() if isinstance(v, (int, float))),
+                    key=lambda x: x[1],
+                    reverse=True,
+                )[:3]
+                if top_axes:
+                    parts.append("Ведущие эмоциональные оси: " + ", ".join(f"{k}={v:.2f}" for k, v in top_axes))
+
+        dom_modes = ingest_res.get("dominant_modes")
+        if isinstance(dom_modes, list) and dom_modes:
+            mode_labels = []
+            for m in dom_modes[:3]:
+                if isinstance(m, dict):
+                    mode_labels.append(str(m.get("name") or m.get("mode") or m.get("mode_id") or m))
+                else:
+                    mode_labels.append(str(m))
+            if mode_labels:
+                parts.append("Активные глубокие режимы: " + ", ".join(mode_labels))
+
+        dlg = ingest_res.get("dialogue_state")
+        if isinstance(dlg, dict):
+            compact_dlg = {k: v for k, v in dlg.items() if k in ("phase", "intimacy", "engagement", "summary", "last_topic") and v}
+            if compact_dlg:
+                parts.append("Динамика диалога: " + json.dumps(compact_dlg, ensure_ascii=False))
+
+    if isinstance(world_ctx, dict):
+        prompt_line = (world_ctx.get("prompt_line") or "").strip()
+        if prompt_line:
+            parts.append(f"Контекст мира и окружения: {prompt_line}")
+        elif world_ctx.get("counterparty_location") or world_ctx.get("environment_cues"):
+            parts.append(
+                f"Окружение собеседника: локация={world_ctx.get('counterparty_location')}, "
+                f"детали={world_ctx.get('environment_cues')}"
+            )
+
+    if not parts:
+        return ""
+    return (
+        "\n\n[ЖИВОЕ ВНУТРЕННЕЕ СОСТОЯНИЕ BRAIN KRISTINA — обязательно отражай его в интонации, "
+        "глубине и реакции, но никогда не называй числа, оси или технические термины вслух]\n"
+        + "\n".join(f"- {p}" for p in parts)
+    )
+
+
+async def synthesize_voice_bytes(text: str, dominant_emotion: str = "") -> bytes | None:
+    clean_text = text.replace("*", "").replace("_", "").replace(" — ", "... ").strip()[:900]
+    if not clean_text:
+        return None
+
+    if ELEVENLABS_API_KEY:
+        try:
+            url = f"{ELEVENLABS_BASE_URL}/v1/text-to-speech/{ELEVENLABS_VOICE_ID}?output_format=mp3_44100_128"
+            # eleven_v3 uses discrete stability (0.0 Creative, 0.5 Natural, 1.0 Robust) + emotion tags
+            is_v3 = "v3" in ELEVENLABS_MODEL_ID.lower()
+            emo_tag = "[softly] " if dominant_emotion in ("warmth", "loneliness", "happiness") else "[warmly] "
+            spoken_text = (emo_tag + clean_text) if is_v3 else clean_text
+            voice_settings = (
+                {"stability": 0.0}
+                if is_v3
+                else {"stability": 0.28, "similarity_boost": 0.80, "style": 0.60, "speed": 0.88, "use_speaker_boost": True}
+            )
+            payload = {
+                "text": spoken_text,
+                "model_id": ELEVENLABS_MODEL_ID,
+                "voice_settings": voice_settings,
+                **({"language_code": "ru"} if is_v3 else {}),
+            }
+            async with httpx.AsyncClient(timeout=40.0, follow_redirects=True) as client:
+                resp = await client.post(
+                    url,
+                    headers={
+                        "xi-api-key": ELEVENLABS_API_KEY,
+                        "Content-Type": "application/json",
+                        "Accept": "audio/ogg, audio/mpeg",
+                    },
+                    json=payload,
+                )
+                resp.raise_for_status()
+                ct = resp.headers.get("content-type", "").lower()
+                if "audio" not in ct and "ogg" not in ct and "octet-stream" not in ct:
+                    raise RuntimeError(f"Unexpected ElevenLabs content-type={ct} url={resp.url}")
+                logger.info("ElevenLabs OK: %d bytes (%s)", len(resp.content), ct)
+                return resp.content
+        except Exception:
+            logger.exception("ElevenLabs TTS failed, falling back to edge-tts")
+
+    try:
+        import edge_tts  # type: ignore
+    except ImportError:
+        logger.warning("edge-tts is not installed; skipping voice synthesis")
+        return None
+
+    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        communicate = edge_tts.Communicate(clean_text, TTS_VOICE)
+        await communicate.save(str(tmp_path))
+        return tmp_path.read_bytes()
+    except Exception:
+        logger.exception("edge-tts synthesis failed")
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+
+
+async def _call_llm(messages: list[dict[str, str]], max_tokens: int = 2500) -> str:
+    async with httpx.AsyncClient(timeout=40.0, follow_redirects=True) as client:
         resp = await client.post(
             LLM_API_URL,
             headers={"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"},
-            json={"model": LLM_MODEL, "messages": messages, "temperature": 0.85, "max_tokens": 350},
+            json={"model": LLM_MODEL, "messages": messages, "temperature": 0.9, "max_tokens": max(max_tokens, 2500)},
         )
         resp.raise_for_status()
-        reply = resp.json()["choices"][0]["message"]["content"].strip()
+        return resp.json()["choices"][0]["message"]["content"].strip()
 
-    history.append({"role": "assistant", "content": reply})
-    return reply
+
+def _tick_wants_send(tick: dict[str, Any] | None) -> bool:
+    if not isinstance(tick, dict):
+        return False
+    if tick.get("should_send") is True or tick.get("send") is True:
+        return True
+    decision = tick.get("decision")
+    if isinstance(decision, dict):
+        if decision.get("should_send") is True or str(decision.get("action", "")).lower() in ("send", "reach_out"):
+            return True
+    if str(decision or "").lower() in ("send", "reach_out"):
+        return True
+    return False
+
+
+async def _proactive_heartbeat_loop(application: Application) -> None:
+    await asyncio.sleep(60)
+    last_sleep_day = ""
+    while True:
+        try:
+            if BRAIN_ENGINE is not None and LLM_API_KEY:
+                today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                do_sleep = today != last_sleep_day
+                for user_id in STORE.get_active_pro_user_ids():
+                    if not STORE.is_age_verified(user_id):
+                        continue
+                    recent = HISTORY.recent(user_id, limit=8)
+                    if not recent:
+                        continue
+                    scope_id = f"companion:{hash_telegram_user(user_id)}"
+                    try:
+                        if do_sleep:
+                            with contextlib.suppress(Exception):
+                                await BRAIN_ENGINE.run_sleep_consolidation(scope_id=scope_id)
+                        tick = await BRAIN_ENGINE.heartbeat_tick(scope_id=scope_id, commit_proactive_send=False)
+                        if not _tick_wants_send(tick):
+                            continue
+                        world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id)
+                        sys_prompt = (
+                            SFW_FLIRT_SYSTEM_PROMPT
+                            + _format_brain_context(tick, world_ctx)
+                            + "\n\n[Инициатива: ты сама пишешь собеседнику первой после паузы. Напиши тёплое, живое, ненавязчивое сообщение (2–4 предложения), мягко вспомнив что-то из прошлых разговоров.]"
+                        )
+                        proactive_text = await _call_llm(
+                            [{"role": "system", "content": sys_prompt}, *recent],
+                            max_tokens=1200,
+                        )
+                        await application.bot.send_message(chat_id=user_id, text=proactive_text)
+                        HISTORY.append(user_id, "assistant", proactive_text)
+                        await BRAIN_ENGINE.record_assistant_reply(
+                            scope_id=scope_id,
+                            reply_id=f"proactive:{int(time.time())}",
+                            reply_text=proactive_text,
+                            is_proactive=True,
+                        )
+                        await BRAIN_ENGINE.heartbeat_tick(scope_id=scope_id, commit_proactive_send=True)
+                        logger.info("Sent proactive message to Pro user %s", user_id)
+                    except Exception:
+                        logger.exception("Proactive tick failed for user %s", user_id)
+                if do_sleep:
+                    last_sleep_day = today
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            logger.exception("Proactive loop error")
+        await asyncio.sleep(PROACTIVE_INTERVAL_SECONDS)
+
+
+async def post_init(application: Application) -> None:
+    global BRAIN_ENGINE, PROACTIVE_TASK
+    brain_store = AsyncSQLiteStateStore(db_path=BRAIN_STATE_DB)
+    appraisal_provider = (
+        HTTPXChatCompletionsProvider(
+            api_key=LLM_API_KEY,
+            base_url=_derive_base_url(LLM_API_URL),
+            model=APPRAISAL_LLM_MODEL,
+        )
+        if LLM_API_KEY
+        else None
+    )
+    BRAIN_ENGINE = BrainEngine(
+        store=brain_store,
+        llm=appraisal_provider,
+        profile=_build_companion_profile(),
+    )
+    await BRAIN_ENGINE.start()
+    PROACTIVE_TASK = asyncio.create_task(_proactive_heartbeat_loop(application))
+    logger.info(
+        "BrainEngine + Proactive Heartbeat started (db=%s, chat_model=%s, appraisal_model=%s, slow_modes=True)",
+        BRAIN_STATE_DB,
+        LLM_MODEL,
+        APPRAISAL_LLM_MODEL,
+    )
+
+
+async def post_shutdown(application: Application) -> None:
+    if PROACTIVE_TASK is not None:
+        PROACTIVE_TASK.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await PROACTIVE_TASK
+    if BRAIN_ENGINE is not None:
+        await BRAIN_ENGINE.shutdown()
+        logger.info("BrainEngine shut down cleanly")
+
+
+async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, str]:
+    if not LLM_API_KEY:
+        return "Я на связи ✨ Осталось добавить LLM_API_KEY в .env, чтобы я могла отвечать по-настоящему.", ""
+
+    scope_id = f"companion:{hash_telegram_user(user_id)}"
+    recent_history = HISTORY.recent(user_id, limit=HISTORY_MAX_TURNS)
+
+    ingest_res: dict[str, Any] | None = None
+    world_ctx: dict[str, Any] | None = None
+    dominant_emotion = ""
+    if BRAIN_ENGINE is not None:
+        try:
+            ingest_res = await BRAIN_ENGINE.ingest_message(
+                scope_id=scope_id,
+                event_id=f"tg:{update_id}",
+                user_input=text,
+                history=recent_history,
+            )
+            world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id)
+            if isinstance(ingest_res, dict) and isinstance(ingest_res.get("fast_state"), dict):
+                dominant_emotion = str(ingest_res["fast_state"].get("dominant_emotion") or "")
+        except Exception:
+            logger.exception("BrainEngine ingest/world failed for scope=%s", scope_id)
+
+    brain_block = _format_brain_context(ingest_res, world_ctx)
+    system_prompt = SFW_FLIRT_SYSTEM_PROMPT + brain_block
+    messages = [{"role": "system", "content": system_prompt}, *recent_history, {"role": "user", "content": text}]
+    reply = await _call_llm(messages, max_tokens=2500)
+
+    HISTORY.append(user_id, "user", text)
+    HISTORY.append(user_id, "assistant", reply)
+
+    if BRAIN_ENGINE is not None:
+        try:
+            await BRAIN_ENGINE.record_assistant_reply(
+                scope_id=scope_id,
+                reply_id=f"reply:{update_id}",
+                reply_text=reply,
+                is_proactive=False,
+            )
+        except Exception:
+            logger.exception("BrainEngine record_assistant_reply failed for scope=%s", scope_id)
+
+    return reply, dominant_emotion
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -93,7 +474,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text(AGE_GATE_TEXT, reply_markup=kb)
         return
 
-    tier = "Pro ✨" if STORE.is_pro(user.id) else "Free (15 сообщений/день)"
+    tier = "Pro ✨ (безлимит и проактивность)" if STORE.is_pro(user.id) else "Free (15 сообщений/день)"
     await msg.reply_text(
         f"Привет! Рада тебя видеть. Твой тариф: {tier}.\n"
         "Напиши, как проходит твой день — я всё запомню."
@@ -111,16 +492,45 @@ async def age_confirm_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
 
+async def tts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg:
+        return
+
+    if not TTS_FEATURE_ENABLED:
+        await msg.reply_text("Голосовые ответы скоро появятся — сейчас настраиваем идеальный голос Кристины ✨")
+        return
+    arg = (context.args[0].strip().lower() if context.args else "")
+    if arg == "off":
+        HISTORY.set_tts_enabled(user.id, False)
+        await msg.reply_text("Голосовые ответы выключены.")
+        return
+
+    if arg == "on" or not HISTORY.is_tts_enabled(user.id):
+        if not STORE.is_pro(user.id):
+            HISTORY.set_tts_enabled(user.id, True)
+            await msg.reply_text("Голосовой режим включён (на Free доступно 1 демо-голосовое, далее — в Pro).")
+            return
+        HISTORY.set_tts_enabled(user.id, True)
+        await msg.reply_text("Голосовые ответы Кристины включены 🎙️ (выключить: /tts off)")
+    else:
+        HISTORY.set_tts_enabled(user.id, False)
+        await msg.reply_text("Голосовые ответы выключены.")
+
+
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     msg = update.effective_message
     if not user or not msg:
         return
+    brain_state = f"Brain Kristina Core: активен 🧠 (chat: {LLM_MODEL}, appraisal: {APPRAISAL_LLM_MODEL})" if BRAIN_ENGINE is not None else "Brain Kristina Core: выключен"
+    tts_state = (f"вкл 🎙️ ({ELEVENLABS_MODEL_ID})" if HISTORY.is_tts_enabled(user.id) else "выкл (/tts on)") if TTS_FEATURE_ENABLED else "скоро ✨"
     if STORE.is_pro(user.id):
-        await msg.reply_text("Твоя Pro-подписка активна ✨ Доступны безлимитный чат и проактивные сообщения.")
+        await msg.reply_text(f"Твоя Pro-подписка активна ✨\n{brain_state}\nГолос: {tts_state}\nПроактивность + 12 режимов: вкл")
     else:
         await msg.reply_text(
-            f"Сейчас активен бесплатный тариф (15 сообщений/день).\nОформить Pro: {LANDING_URL}"
+            f"Сейчас активен бесплатный тариф (15 сообщений/день).\n{brain_state}\nГолос: {tts_state}\nОформить Pro: {LANDING_URL}"
         )
 
 
@@ -128,7 +538,7 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     msg = update.effective_message
     if user and msg:
-        USER_HISTORY.pop(user.id, None)
+        HISTORY.clear(user.id)
         await msg.reply_text("Контекст текущей сессии очищен.")
 
 
@@ -155,24 +565,123 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await msg.reply_text(quota.reason)
         return
 
+    with contextlib.suppress(Exception):
+        await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
+
+    dominant_emotion = ""
     try:
-        reply = await generate_reply(user.id, msg.text)
+        reply, dominant_emotion = await generate_reply(user.id, update.update_id, msg.text)
     except Exception:
         logger.exception("LLM generation failed for user %s", user.id)
         reply = "Чуть задумалась и потеряла нить — повтори, пожалуйста, ещё раз?"
+
+    await msg.reply_text(reply)
+
+    if TTS_FEATURE_ENABLED and HISTORY.is_tts_enabled(user.id):
+        tts_q = STORE.check_and_consume_quota(user.id, action="tts")
+        if tts_q.allowed:
+            with contextlib.suppress(Exception):
+                await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.RECORD_VOICE)
+            audio = await synthesize_voice_bytes(reply, dominant_emotion=dominant_emotion)
+            if audio:
+                buf = io.BytesIO(audio)
+                buf.name = "kristina_voice.mp3"
+                await msg.reply_voice(voice=buf, filename="kristina_voice.mp3")
+        else:
+            HISTORY.set_tts_enabled(user.id, False)
+            await msg.reply_text(tts_q.reason)
+
+
+
+
+async def transcribe_voice_bytes(ogg_bytes: bytes) -> str:
+    """Transcribe Telegram OGG voice message via ElevenLabs Scribe v2."""
+    if not ELEVENLABS_API_KEY:
+        raise RuntimeError("ELEVENLABS_API_KEY is not configured for STT")
+    url = f"{ELEVENLABS_BASE_URL}/v1/speech-to-text"
+    files = {"file": ("voice.ogg", ogg_bytes, "audio/ogg")}
+    data = {"model_id": "scribe_v2", "language_code": "ru"}
+    async with httpx.AsyncClient(timeout=45.0, follow_redirects=True) as client:
+        resp = await client.post(
+            url,
+            headers={"xi-api-key": ELEVENLABS_API_KEY, "Accept": "application/json"},
+            data=data,
+            files=files,
+        )
+        resp.raise_for_status()
+        return str(resp.json().get("text") or "").strip()
+
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or not msg.voice:
+        return
+
+    if not STORE.is_age_verified(user.id):
+        kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("Мне уже есть 18 лет", callback_data="age_confirm_18")]]
+        )
+        await msg.reply_text(AGE_GATE_TEXT, reply_markup=kb)
+        return
+
+    if msg.voice.duration and msg.voice.duration > 180:
+        await msg.reply_text("Голосовое чуть длинновато — расскажи покороче (до 3 минут), я внимательно слушаю ✨")
+        return
+
+    quota = STORE.check_and_consume_quota(user.id, action="chat")
+    if not quota.allowed:
+        await msg.reply_text(quota.reason)
+        return
+
+    with contextlib.suppress(Exception):
+        await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
+
+    try:
+        tg_file = await msg.voice.get_file()
+        ogg_bytes = bytes(await tg_file.download_as_bytearray())
+        transcript = await transcribe_voice_bytes(ogg_bytes)
+    except Exception:
+        logger.exception("Voice transcription failed for user %s", user.id)
+        await msg.reply_text("Не совсем расслышала голосовое — повтори, пожалуйста, ещё раз или напиши текстом?")
+        return
+
+    if not transcript:
+        await msg.reply_text("Кажется, в голосовом была тишина — скажи ещё раз ✨")
+        return
+
+    safe_reply = check_sfw_input(transcript)
+    if safe_reply:
+        await msg.reply_text(safe_reply)
+        return
+
+    try:
+        reply, _ = await generate_reply(user.id, update.update_id, f"[Голосовое сообщение пользователя]: {transcript}")
+    except Exception:
+        logger.exception("LLM generation failed for voice user %s", user.id)
+        reply = "Чуть задумалась и потеряла нить — повтори, пожалуйста, ещё раз?"
+
     await msg.reply_text(reply)
 
 
 def main() -> None:
     if not TELEGRAM_TOKEN:
         raise RuntimeError("Set COMPANION_TELEGRAM_TOKEN in .env")
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(TELEGRAM_TOKEN)
+        .post_init(post_init)
+        .post_shutdown(post_shutdown)
+        .build()
+    )
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CommandHandler("tts", tts_cmd))
     app.add_handler(CommandHandler("clear", clear_cmd))
     app.add_handler(CallbackQueryHandler(age_confirm_cb, pattern=r"^age_confirm_18$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
-    logger.info("Starting Kristina SFW Companion (18+) bot...")
+    app.add_handler(MessageHandler(filters.VOICE, handle_voice))
+    logger.info("Starting Kristina SFW Companion (18+) with full BrainEngine v1.5.2...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
