@@ -1,0 +1,4 @@
+python-telegram-bot>=21.6
+httpx>=0.27.0
+python-dotenv>=1.0.1
+kristina-brain-core @ git+https://github.com/donjonson-hash/kristina-brain-core.git@v1.5.2

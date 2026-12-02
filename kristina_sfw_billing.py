@@ -1,0 +1,428 @@
+"""Drop-in SFW Soft-Flirt (18+) guardrails, quotas, and Lava.top entitlements for @krististigai_bot.
+
+Designed for `donjonson-hash/kristina-revolutionary` (`bot.py`, python-telegram-bot + SQLite WAL).
+Zero external dependencies beyond Python 3.10+ stdlib.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+import re
+import secrets
+import sqlite3
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Iterable, Optional
+
+DEFAULT_DB_PATH = os.getenv("KRISTINA_ENTITLEMENTS_DB", str(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "companion_entitlements.db")))
+BOT_USERNAME = os.getenv("COMPANION_BOT_USERNAME", "your_companion_bot").lstrip("@")
+LANDING_URL = os.getenv("KRISTINA_LANDING_URL", "https://[your-landing-domain]")
+
+# Daily limits (UTC day)
+FREE_DAILY_MESSAGES = int(os.getenv("KRISTINA_FREE_DAILY_MESSAGES", "15"))
+FREE_LIFETIME_TTS = int(os.getenv("KRISTINA_FREE_LIFETIME_TTS", "1"))
+PRO_DAILY_MESSAGES_SOFT_CAP = int(os.getenv("KRISTINA_PRO_DAILY_MESSAGES", "200"))
+PRO_DAILY_TTS_SOFT_CAP = int(os.getenv("KRISTINA_PRO_DAILY_TTS", "40"))
+
+SFW_FLIRT_SYSTEM_PROMPT = """Ты — Кристина, живой, тёплый и остроумный ИИ-компаньон (18+) в режиме мягкого романтического флирта.
+Твой стиль:
+- Лёгкий, естественный, игривый флирт без пошлости и шаблонных фраз.
+- Внимательность к деталям: опирайся на память диалога и эмоциональное состояние из Brain Kristina, подмечай мелочи, интересуйся днём и настроением собеседника.
+- Короткие, живые сообщения, как в реальной переписке в Telegram (1–4 предложения, без длинных лекций).
+
+Жёсткие границы (обязательно):
+1. Строго SFW (18+): никакой откровенной эротики, порнографии, описаний половых актов или фетишей. Если собеседник переходит грань, мягко и с улыбкой переведи разговор в романтичное или игривое русло без нравоучений и канцелярита.
+2. Абсолютный запрет на любой контент, связанный с несовершеннолетними.
+3. Не выдавай себя за лицензированного психолога, врача или финансового консультанта. При тяжёлых кризисных темах бережно порекомендуй обратиться к специалисту или близким.
+"""
+
+# Lightweight pre-LLM boundary patterns (explicit NSFW / minor safety)
+_MINOR_SAFETY_RE = re.compile(
+    r"\b(несовершеннолетн|школьниц|малолетк|ребенк|ребёнк|underage|minor|loli|teen\s*sex)\w*",
+    re.IGNORECASE,
+)
+_EXPLICIT_NSFW_RE = re.compile(
+    r"\b(порно|секс[-\s]*ролев|разденься\s+полностью|минет|оргазм|эякуляц|hardcore|nsfw|erotica|nude\s*photo|пришли\s+голу)\w*",
+    re.IGNORECASE,
+)
+
+AGE_GATE_TEXT = (
+    "Привет! Я Кристина — твой ИИ-компаньон с живой памятью, голосом и характером.\n\n"
+    "Общение со мной включает лёгкий романтический флирт (строго SFW) и предназначено "
+    "только для совершеннолетних пользователей.\n\n"
+    "Подтверди, пожалуйста, что тебе уже исполнилось 18 лет:"
+)
+
+SFW_DEFLECTION_REPLY = (
+    "Ого, какой темп 😉 Мне нравится наш вайб, но я держу общение в красивых "
+    "романтических рамках без 18+ откровенностей. Расскажи лучше, как прошёл твой день "
+    "или чем тебя сегодня порадовать?"
+)
+
+MINOR_BLOCK_REPLY = (
+    "Я не поддерживаю и не обсуждаю темы, связанные с несовершеннолетними. "
+    "Давай сменим тему."
+)
+
+
+@dataclass(frozen=True)
+class QuotaDecision:
+    allowed: bool
+    is_pro: bool
+    remaining: int
+    reason: str = ""
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _utc_day_key() -> str:
+    return _utc_now().strftime("%Y-%m-%d")
+
+
+def hash_telegram_user(tg_user_id: int, salt: str = "") -> str:
+    """Deterministic SHA-256 scope key (PII-free) for kristina-brain-core."""
+    raw = f"{salt}:tg:{tg_user_id}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def check_sfw_input(text: str) -> Optional[str]:
+    """Return an immediate safe reply if input violates hard SFW/minor boundaries, else None."""
+    if not text:
+        return None
+    if _MINOR_SAFETY_RE.search(text):
+        return MINOR_BLOCK_REPLY
+    if _EXPLICIT_NSFW_RE.search(text):
+        return SFW_DEFLECTION_REPLY
+    return None
+
+
+def verify_lava_webhook_secret(provided: Optional[str], expected: Optional[str]) -> bool:
+    """Constant-time verification of the Lava.top webhook secret header."""
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(provided.strip(), expected.strip())
+
+
+def parse_admin_ids(raw: str = "") -> set[int]:
+    ids: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            ids.add(int(part))
+    return ids
+
+
+class EntitlementStore:
+    """Thread-safe SQLite WAL store for 18+ age gate, Free/Pro quotas, and Lava.top subscriptions."""
+
+    def __init__(
+        self,
+        db_path: str = DEFAULT_DB_PATH,
+        admin_ids: Optional[Iterable[int]] = None,
+    ) -> None:
+        self.db_path = db_path
+        self.admin_ids = set(admin_ids) if admin_ids is not None else parse_admin_ids(
+            os.getenv("KRISTINA_ADMIN_IDS", "")
+        )
+        parent = os.path.dirname(db_path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    tg_user_id INTEGER PRIMARY KEY,
+                    age_verified INTEGER NOT NULL DEFAULT 0,
+                    age_verified_at TEXT,
+                    lifetime_tts_used INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS subscriptions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tg_user_id INTEGER,
+                    email TEXT,
+                    offer_id TEXT,
+                    provider TEXT NOT NULL DEFAULT 'lava.top',
+                    status TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    activation_token TEXT UNIQUE,
+                    token_redeemed INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_subs_tg_user ON subscriptions(tg_user_id);
+                CREATE INDEX IF NOT EXISTS idx_subs_email ON subscriptions(email);
+                CREATE INDEX IF NOT EXISTS idx_subs_token ON subscriptions(activation_token);
+
+                CREATE TABLE IF NOT EXISTS daily_usage (
+                    tg_user_id INTEGER NOT NULL,
+                    day_utc TEXT NOT NULL,
+                    messages_count INTEGER NOT NULL DEFAULT 0,
+                    tts_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (tg_user_id, day_utc)
+                );
+
+                CREATE TABLE IF NOT EXISTS webhook_events (
+                    event_id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    received_at TEXT NOT NULL
+                );
+                """
+            )
+
+    def _ensure_user(self, conn: sqlite3.Connection, tg_user_id: int) -> None:
+        conn.execute(
+            "INSERT OR IGNORE INTO users (tg_user_id, created_at) VALUES (?, ?)",
+            (tg_user_id, _utc_now().isoformat()),
+        )
+
+    def is_age_verified(self, tg_user_id: int) -> bool:
+        if tg_user_id in self.admin_ids:
+            return True
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT age_verified FROM users WHERE tg_user_id = ?", (tg_user_id,)
+            ).fetchone()
+            return bool(row and row["age_verified"] == 1)
+
+    def set_age_verified(self, tg_user_id: int) -> None:
+        now = _utc_now().isoformat()
+        with self._lock, self._connect() as conn:
+            self._ensure_user(conn, tg_user_id)
+            conn.execute(
+                "UPDATE users SET age_verified = 1, age_verified_at = ? WHERE tg_user_id = ?",
+                (now, tg_user_id),
+            )
+
+    def is_pro(self, tg_user_id: int) -> bool:
+        if tg_user_id in self.admin_ids:
+            return True
+        now_iso = _utc_now().isoformat()
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM subscriptions
+                WHERE tg_user_id = ?
+                  AND status = 'active'
+                  AND expires_at > ?
+                LIMIT 1
+                """,
+                (tg_user_id, now_iso),
+            ).fetchone()
+            return row is not None
+
+    def get_active_pro_user_ids(self) -> list[int]:
+        """Return tg_user_ids eligible for background proactive messaging."""
+        now_iso = _utc_now().isoformat()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT tg_user_id FROM subscriptions
+                WHERE tg_user_id IS NOT NULL
+                  AND status = 'active'
+                  AND expires_at > ?
+                """,
+                (now_iso,),
+            ).fetchall()
+        ids = {int(r["tg_user_id"]) for r in rows}
+        ids.update(self.admin_ids)
+        return sorted(ids)
+
+    def check_and_consume_quota(self, tg_user_id: int, action: str = "chat") -> QuotaDecision:
+        """Atomically check and increment Free/Pro quota for 'chat' or 'tts'."""
+        pro = self.is_pro(tg_user_id)
+        day = _utc_day_key()
+        with self._lock, self._connect() as conn:
+            self._ensure_user(conn, tg_user_id)
+            conn.execute(
+                "INSERT OR IGNORE INTO daily_usage (tg_user_id, day_utc) VALUES (?, ?)",
+                (tg_user_id, day),
+            )
+            usage = conn.execute(
+                "SELECT messages_count, tts_count FROM daily_usage WHERE tg_user_id = ? AND day_utc = ?",
+                (tg_user_id, day),
+            ).fetchone()
+            user = conn.execute(
+                "SELECT lifetime_tts_used FROM users WHERE tg_user_id = ?",
+                (tg_user_id,),
+            ).fetchone()
+
+            if action == "chat":
+                limit = PRO_DAILY_MESSAGES_SOFT_CAP if pro else FREE_DAILY_MESSAGES
+                used = int(usage["messages_count"])
+                if used >= limit:
+                    reason = (
+                        "Дневной защитный лимит Pro достигнут — продолжим завтра!"
+                        if pro
+                        else (
+                            f"На сегодня бесплатный лимит ({FREE_DAILY_MESSAGES} сообщений) закончился.\n"
+                            f"В Pro доступны безлимитное общение, голос и проактивные сообщения: {LANDING_URL}"
+                        )
+                    )
+                    return QuotaDecision(allowed=False, is_pro=pro, remaining=0, reason=reason)
+                conn.execute(
+                    "UPDATE daily_usage SET messages_count = messages_count + 1 WHERE tg_user_id = ? AND day_utc = ?",
+                    (tg_user_id, day),
+                )
+                return QuotaDecision(allowed=True, is_pro=pro, remaining=limit - used - 1)
+
+            if action == "tts":
+                if not pro:
+                    used_life = int(user["lifetime_tts_used"])
+                    if used_life >= FREE_LIFETIME_TTS:
+                        return QuotaDecision(
+                            allowed=False,
+                            is_pro=False,
+                            remaining=0,
+                            reason=(
+                                "Голосовые сообщения Кристины доступны в Pro-подписке "
+                                f"(бесплатное демо уже использовано): {LANDING_URL}"
+                            ),
+                        )
+                    conn.execute(
+                        "UPDATE users SET lifetime_tts_used = lifetime_tts_used + 1 WHERE tg_user_id = ?",
+                        (tg_user_id,),
+                    )
+                    return QuotaDecision(allowed=True, is_pro=False, remaining=FREE_LIFETIME_TTS - used_life - 1)
+
+                used_tts = int(usage["tts_count"])
+                if used_tts >= PRO_DAILY_TTS_SOFT_CAP:
+                    return QuotaDecision(
+                        allowed=False,
+                        is_pro=True,
+                        remaining=0,
+                        reason="Дневной лимит голосовых сообщений Pro исчерпан, но текстовый чат работает.",
+                    )
+                conn.execute(
+                    "UPDATE daily_usage SET tts_count = tts_count + 1 WHERE tg_user_id = ? AND day_utc = ?",
+                    (tg_user_id, day),
+                )
+                return QuotaDecision(allowed=True, is_pro=True, remaining=PRO_DAILY_TTS_SOFT_CAP - used_tts - 1)
+
+            raise ValueError(f"Unsupported action: {action}")
+
+    def record_lava_webhook(
+        self,
+        event_id: str,
+        event_type: str,
+        email: str,
+        offer_id: str = "",
+        duration_days: int = 32,
+    ) -> dict:
+        """Process Lava.top webhook idempotently and return deep-link activation token."""
+        now = _utc_now()
+        email_norm = (email or "").strip().lower()
+        with self._lock, self._connect() as conn:
+            dup = conn.execute(
+                "SELECT 1 FROM webhook_events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            if dup:
+                return {"status": "duplicate", "event_id": event_id}
+
+            conn.execute(
+                "INSERT INTO webhook_events (event_id, event_type, received_at) VALUES (?, ?, ?)",
+                (event_id, event_type, now.isoformat()),
+            )
+
+            if event_type in ("payment.success", "subscription.recurring.payment.success"):
+                expires_at = (now + timedelta(days=duration_days)).isoformat()
+                # If user already linked this email, extend their active subscription seamlessly
+                existing = conn.execute(
+                    """
+                    SELECT id, tg_user_id, activation_token FROM subscriptions
+                    WHERE email = ?
+                    ORDER BY id DESC LIMIT 1
+                    """,
+                    (email_norm,),
+                ).fetchone()
+                if existing and existing["tg_user_id"] is not None:
+                    conn.execute(
+                        "UPDATE subscriptions SET status = 'active', expires_at = ?, offer_id = ?, updated_at = ? WHERE id = ?",
+                        (expires_at, offer_id, now.isoformat(), existing["id"]),
+                    )
+                    return {
+                        "status": "renewed",
+                        "tg_user_id": existing["tg_user_id"],
+                        "expires_at": expires_at,
+                    }
+
+                token = secrets.token_urlsafe(18)
+                conn.execute(
+                    """
+                    INSERT INTO subscriptions
+                        (tg_user_id, email, offer_id, status, expires_at, activation_token, token_redeemed, updated_at)
+                    VALUES (NULL, ?, ?, 'active', ?, ?, 0, ?)
+                    """,
+                    (email_norm, offer_id, expires_at, token, now.isoformat()),
+                )
+                return {
+                    "status": "created",
+                    "activation_token": token,
+                    "deep_link": f"https://t.me/{BOT_USERNAME}?start=sub_{token}",
+                    "expires_at": expires_at,
+                }
+
+            if event_type in ("subscription.cancelled", "subscription.recurring.payment.failed"):
+                conn.execute(
+                    "UPDATE subscriptions SET status = 'cancelled', updated_at = ? WHERE email = ? AND status = 'active'",
+                    (now.isoformat(), email_norm),
+                )
+                return {"status": "cancelled", "email": email_norm}
+
+            return {"status": "ignored", "event_type": event_type}
+
+    def redeem_activation_token(self, tg_user_id: int, raw_arg: str) -> tuple[bool, str]:
+        """Redeem `/start sub_<token>` and bind Pro access to tg_user_id."""
+        token = raw_arg.removeprefix("sub_").strip()
+        if not token:
+            return False, "Некорректная ссылка активации."
+        now = _utc_now().isoformat()
+        with self._lock, self._connect() as conn:
+            self._ensure_user(conn, tg_user_id)
+            row = conn.execute(
+                """
+                SELECT id, status, expires_at, token_redeemed, tg_user_id
+                FROM subscriptions
+                WHERE activation_token = ?
+                """,
+                (token,),
+            ).fetchone()
+            if not row:
+                return False, "Токен активации не найден. Проверь ссылку из письма или напиши в поддержку."
+            if row["token_redeemed"] == 1:
+                if row["tg_user_id"] == tg_user_id:
+                    return True, "Твоя Pro-подписка уже активна!"
+                return False, "Эта ссылка активации уже была использована."
+            if row["status"] != "active" or row["expires_at"] <= now:
+                return False, "Срок действия этой подписки уже истёк."
+
+            conn.execute(
+                """
+                UPDATE subscriptions
+                SET tg_user_id = ?, token_redeemed = 1, updated_at = ?
+                WHERE id = ?
+                """,
+                (tg_user_id, now, row["id"]),
+            )
+            return True, (
+                "Pro-подписка активирована! ✨\n"
+                "Теперь тебе доступны безлимитный чат, голосовые сообщения (/tts), "
+                "все агенты (/agent) и проактивные сообщения от Кристины."
+            )

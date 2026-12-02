@@ -1,0 +1,15 @@
+[Unit]
+Description=Kristina SFW Companion (18+) Telegram Bot
+After=network.target
+
+[Service]
+User=kristina
+WorkingDirectory=/opt/kristina-companion-bot
+EnvironmentFile=/opt/kristina-companion-bot/.env
+ExecStart=/opt/kristina-companion-bot/venv/bin/python bot.py
+Restart=always
+RestartSec=5
+ReadWritePaths=/opt/kristina-companion-bot/data
+
+[Install]
+WantedBy=multi-user.target

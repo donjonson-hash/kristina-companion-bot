@@ -1,0 +1,15 @@
+[Unit]
+Description=Kristina Companion Lava.top Webhook Receiver
+After=network.target
+
+[Service]
+User=kristina
+WorkingDirectory=/opt/kristina-companion-bot
+EnvironmentFile=/opt/kristina-companion-bot/.env
+ExecStart=/opt/kristina-companion-bot/venv/bin/python lava_webhook_server.py
+Restart=always
+RestartSec=5
+ReadWritePaths=/opt/kristina-companion-bot/data
+
+[Install]
+WantedBy=multi-user.target
