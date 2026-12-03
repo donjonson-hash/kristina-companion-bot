@@ -37,6 +37,7 @@ from kristina_brain import (
     HTTPXChatCompletionsProvider,
     PersonaProfile,
 )
+from dream_diary import DreamDiaryStore, register_dream_handlers
 from kristina_sfw_billing import (
     AGE_GATE_TEXT,
     LANDING_URL,
@@ -63,6 +64,7 @@ APPRAISAL_LLM_MODEL = os.getenv("APPRAISAL_LLM_MODEL", "openai/gpt-4o-mini")
 HISTORY_MAX_TURNS = int(os.getenv("HISTORY_MAX_TURNS", "20"))
 BRAIN_STATE_DB = os.getenv("COMPANION_BRAIN_DB", str(DATA_DIR / "companion_brain_state.db"))
 CHAT_HISTORY_DB = os.getenv("COMPANION_HISTORY_DB", str(DATA_DIR / "companion_history.db"))
+DREAM_DIARY_DB = os.getenv("COMPANION_DREAMS_DB", str(DATA_DIR / "companion_dreams.db"))
 TTS_FEATURE_ENABLED = os.getenv("TTS_FEATURE_ENABLED", "0") == "1"
 TTS_VOICE = os.getenv("COMPANION_TTS_VOICE", "ru-RU-SvetlanaNeural")
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
@@ -72,6 +74,8 @@ ELEVENLABS_BASE_URL = os.getenv("ELEVENLABS_BASE_URL", "https://api.elevenlabs.i
 PROACTIVE_INTERVAL_SECONDS = int(os.getenv("PROACTIVE_INTERVAL_SECONDS", "1800"))
 
 STORE = EntitlementStore()
+DREAM_STORE = DreamDiaryStore(DREAM_DIARY_DB)
+MORNING_DREAMS_TICK = None
 BRAIN_ENGINE: BrainEngine | None = None
 PROACTIVE_TASK: asyncio.Task[None] | None = None
 
@@ -367,6 +371,8 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
                         logger.exception("Proactive tick failed for user %s", user_id)
                 if do_sleep:
                     last_sleep_day = today
+                if MORNING_DREAMS_TICK is not None:
+                    await MORNING_DREAMS_TICK()
         except asyncio.CancelledError:
             break
         except Exception:
@@ -678,6 +684,17 @@ def main() -> None:
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("tts", tts_cmd))
     app.add_handler(CommandHandler("clear", clear_cmd))
+    global MORNING_DREAMS_TICK
+    MORNING_DREAMS_TICK = register_dream_handlers(
+        app,
+        dream_store=DREAM_STORE,
+        entitlement_store=STORE,
+        history_store=HISTORY,
+        get_brain_engine=lambda: BRAIN_ENGINE,
+        call_llm=_call_llm,
+        base_system_prompt=SFW_FLIRT_SYSTEM_PROMPT,
+        landing_url=LANDING_URL,
+    )
     app.add_handler(CallbackQueryHandler(age_confirm_cb, pattern=r"^age_confirm_18$"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
