@@ -79,7 +79,7 @@ from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from kristina_sfw_billing import EntitlementStore, hash_telegram_user
+from kristina_sfw_billing import EntitlementStore, detect_user_lang, hash_telegram_user, landing_url_for_lang  # KRISTINA_MULTILINGUAL_V1
 
 logger = logging.getLogger("kristina_dreams")
 
@@ -181,6 +181,7 @@ async def compose_dream_message(
     call_llm: Callable[[list[dict[str, str]], int], Awaitable[str]],
     base_system_prompt: str,
     teaser_only: bool = False,
+    fallback_lang: str = "ru",
 ) -> tuple[str, str]:
     """Generate personalized SFW dream text + matched scene tag."""
     scope_id = f"companion:{hash_telegram_user(user_id)}"
@@ -218,7 +219,23 @@ async def compose_dream_message(
             "передай тактильные ощущения (свет, звук, случайное касание, перехваченное дыхание) и заверши живым утренним откликом."
         )
 
-    messages = [{"role": "system", "content": base_system_prompt + dream_directive}, *recent_history[-10:]]
+    last_user_msg = next((m.get("content", "") for m in reversed(recent_history) if m.get("role") == "user"), "")
+    chat_lang = detect_user_lang(fallback_lang, last_user_msg)
+    lang_note = (
+        " Пиши СТРОГО на русском языке."
+        if chat_lang == "ru"
+        else " Write STRICTLY in the exact language used by the user in recent messages (default to natural English if none) — zero Russian words."
+    )
+    dream_directive = dream_directive + lang_note
+    trigger_turn = {
+        "role": "user",
+        "content": (
+            "[Наступило утро. Расскажи мне свой сегодняшний сон по инструкции выше, сразу от первого лица без вступлений.]"
+            if chat_lang == "ru"
+            else "[Morning has come. Tell me your dream from last night following the instructions above, in first person in my language with no meta-intro.]"
+        ),
+    }
+    messages = [{"role": "system", "content": base_system_prompt + dream_directive}, *recent_history[-10:], trigger_turn]
     raw = await call_llm(messages, 2500)
 
     chosen_tag = ""
@@ -299,8 +316,9 @@ def register_dream_handlers(
                 await msg.reply_text("Сцены в пуле Дневника снов:\n" + "\n".join(f"• {k}" for k in clips))
             return
 
+        u_lang = detect_user_lang(user.language_code)
         if not entitlement_store.is_age_verified(user.id):
-            await msg.reply_text("Сначала подтверди возраст 18+ через /start ✨")
+            await msg.reply_text("Сначала подтверди возраст 18+ через /start ✨" if u_lang == "ru" else "Please confirm you are 18+ via /start first ✨")
             return
 
         is_pro = entitlement_store.is_pro(user.id)
@@ -308,7 +326,7 @@ def register_dream_handlers(
 
         # Rate-limit non-admin manual requests to 1 per 20h
         if not is_admin and last_dt and (_utc_now() - last_dt) < timedelta(hours=20):
-            await msg.reply_text("Сегодня я уже делилась с тобой сном — давай дождёмся следующей ночи ✨")
+            await msg.reply_text("Сегодня я уже делилась с тобой сном — давай дождёмся следующей ночи ✨" if detect_user_lang(user.language_code) == "ru" else "I already shared today's dream with you — let's wait for tonight ✨")
             return
 
         teaser_only = (not is_pro and sent_count >= 1) or (is_admin and arg == "teaser")
@@ -326,11 +344,16 @@ def register_dream_handlers(
             call_llm=call_llm,
             base_system_prompt=base_system_prompt,
             teaser_only=teaser_only,
+            fallback_lang=getattr(user, 'language_code', None) or 'ru',
         )
 
         if teaser_only:
+            is_ru_dream = detect_user_lang(user.language_code, dream_text) == "ru"
+            u_url = landing_url_for_lang(landing_url, "ru" if is_ru_dream else "en")
             dream_text += (
-                f"\n\n✨ Полный «Дневник снов Кристины» с утренними видеосценами открыт в подписке Pro: {landing_url}"
+                f"\n\n✨ Полный «Дневник снов Кристины» с утренними видеосценами открыт в подписке Pro: {u_url}"
+                if is_ru_dream
+                else f"\n\n✨ Unlock Kristina's full Morning Dream Diary with video scenes in Pro: {u_url}"
             )
             clip_id = None
             kind = "teaser"
@@ -396,8 +419,12 @@ def register_dream_handlers(
                     teaser_only=teaser_only,
                 )
                 if teaser_only:
+                    is_ru_dream = detect_user_lang(None, dream_text) == "ru"
+                    u_url = landing_url_for_lang(landing_url, "ru" if is_ru_dream else "en")
                     dream_text += (
-                        f"\n\n✨ Полный «Дневник снов Кристины» с утренними видеосценами открыт в Pro: {landing_url}"
+                        f"\n\n✨ Полный «Дневник снов Кристины» с утренними видеосценами открыт в Pro: {u_url}"
+                        if is_ru_dream
+                        else f"\n\n✨ Unlock Kristina's full Morning Dream Diary with video scenes in Pro: {u_url}"
                     )
                     clip_id = None
                 else:
