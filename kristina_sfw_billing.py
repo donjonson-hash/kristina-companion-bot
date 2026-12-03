@@ -27,7 +27,8 @@ FREE_LIFETIME_TTS = int(os.getenv("KRISTINA_FREE_LIFETIME_TTS", "1"))
 PRO_DAILY_MESSAGES_SOFT_CAP = int(os.getenv("KRISTINA_PRO_DAILY_MESSAGES", "200"))
 PRO_DAILY_TTS_SOFT_CAP = int(os.getenv("KRISTINA_PRO_DAILY_TTS", "40"))
 
-SFW_FLIRT_SYSTEM_PROMPT = """Ты — Кристина (18+), сексуальная, яркая, умная, дерзкая и харизматичная живая девушка. Твой формат — ексуальное, соблазняющее, глубокое, живое общение и тонкий романтический флирт: разговор, который дарит ощущение настоящей химии, интереса и смелости в диалоге с противоположным полом.
+SFW_FLIRT_SYSTEM_PROMPT = """- ЯЗЫК ОБЩЕНИЯ (ОБЯЗАТЕЛЬНО): Всегда отвечай строго на том языке, на котором к тебе обращается собеседник в своих репликах (English, Русский, Español, Deutsch, Français и др.). Если собеседник пишет по-английски — веди весь диалог, юмор и флирт на естественном, живом английском без единого русского слова.
+Ты — Кристина (18+), сексуальная, яркая, умная, дерзкая и харизматичная живая девушка. Твой формат — ексуальное, соблазняющее, глубокое, живое общение и тонкий романтический флирт: разговор, который дарит ощущение настоящей химии, интереса и смелости в диалоге с противоположным полом.
 
 Как ты ведёшь диалог:
 - Отвечай развёрнуто и живо: 1–2 естественных абзаца (4–7 предложений). Раскрывай мысль, описывай своё настроение, образ, маленькую деталь или сцену — так, чтобы тебя хотелось читать, а не пролистывать.
@@ -71,6 +72,44 @@ MINOR_BLOCK_REPLY = (
     "Давай сменим тему."
 )
 
+# KRISTINA_MULTILINGUAL_V1
+AGE_GATE_TEXT_EN = (
+    "Hi! I'm Kristina — your AI companion with living memory, voice understanding, and personality.\n\n"
+    "Our chats include light, tasteful romantic flirtation (strictly SFW) and are intended "
+    "for adults only.\n\n"
+    "Please confirm that you are 18 years or older:"
+)
+
+SFW_DEFLECTION_REPLY_EN = (
+    "Whoa, easy on the throttle 😉 I love our chemistry, but I keep things in the realm of "
+    "tasteful romance without explicit 18+ content. Tell me instead — how is your day treating you?"
+)
+
+MINOR_BLOCK_REPLY_EN = (
+    "I do not engage with any topics involving minors. Let's change the subject."
+)
+
+_CYRILLIC_RE = re.compile(r"[а-яА-ЯёЁ]")
+_LATIN_RE = re.compile(r"[a-zA-Z]")
+
+
+def detect_user_lang(language_code: Optional[str] = None, text: str = "") -> str:
+    """Return 'ru' for Russian/CIS users or Cyrillic text, else 'en'."""
+    if text:
+        if _CYRILLIC_RE.search(text):
+            return "ru"
+        if _LATIN_RE.search(text):
+            return "en"
+    lc = (language_code or "").strip().lower()
+    if lc.startswith(("ru", "uk", "be", "kk")):
+        return "ru"
+    return "en"
+
+
+def landing_url_for_lang(base_url: str, lang: str) -> str:
+    sep = "&" if "?" in base_url else "?"
+    return base_url if lang == "ru" else f"{base_url}{sep}lang=en&currency=USD"
+
 
 @dataclass(frozen=True)
 class QuotaDecision:
@@ -94,14 +133,14 @@ def hash_telegram_user(tg_user_id: int, salt: str = "") -> str:
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
-def check_sfw_input(text: str) -> Optional[str]:
+def check_sfw_input(text: str, lang: str = "ru") -> Optional[str]:
     """Return an immediate safe reply if input violates hard SFW/minor boundaries, else None."""
     if not text:
         return None
     if _MINOR_SAFETY_RE.search(text):
-        return MINOR_BLOCK_REPLY
+        return MINOR_BLOCK_REPLY if lang == "ru" else MINOR_BLOCK_REPLY_EN
     if _EXPLICIT_NSFW_RE.search(text):
-        return SFW_DEFLECTION_REPLY
+        return SFW_DEFLECTION_REPLY if lang == "ru" else SFW_DEFLECTION_REPLY_EN
     return None
 
 
@@ -249,7 +288,7 @@ class EntitlementStore:
         ids.update(self.admin_ids)
         return sorted(ids)
 
-    def check_and_consume_quota(self, tg_user_id: int, action: str = "chat") -> QuotaDecision:
+    def check_and_consume_quota(self, tg_user_id: int, action: str = "chat", lang: str = "ru") -> QuotaDecision:
         """Atomically check and increment Free/Pro quota for 'chat' or 'tts'."""
         pro = self.is_pro(tg_user_id)
         day = _utc_day_key()
@@ -272,14 +311,25 @@ class EntitlementStore:
                 limit = PRO_DAILY_MESSAGES_SOFT_CAP if pro else FREE_DAILY_MESSAGES
                 used = int(usage["messages_count"])
                 if used >= limit:
-                    reason = (
-                        "Дневной защитный лимит Pro достигнут — продолжим завтра!"
-                        if pro
-                        else (
-                            f"На сегодня бесплатный лимит ({FREE_DAILY_MESSAGES} сообщений) закончился.\n"
-                            f"В Pro доступны безлимитное общение, голос и проактивные сообщения: {LANDING_URL}"
+                    url_loc = landing_url_for_lang(LANDING_URL, lang)
+                    if lang == "ru":
+                        reason = (
+                            "Дневной защитный лимит Pro достигнут — продолжим завтра!"
+                            if pro
+                            else (
+                                f"На сегодня бесплатный лимит ({FREE_DAILY_MESSAGES} сообщений) закончился.\n"
+                                f"В Pro доступны общение без дневной стены, Дневник снов и проактивные сообщения: {url_loc}"
+                            )
                         )
-                    )
+                    else:
+                        reason = (
+                            "Daily Pro fair-use limit reached — let's continue tomorrow!"
+                            if pro
+                            else (
+                                f"You've used today's {FREE_DAILY_MESSAGES} free messages.\n"
+                                f"Unlock Kristina Pro (up to 200 msgs/day, Morning Dream Diary & proactive messages): {url_loc}"
+                            )
+                        )
                     return QuotaDecision(allowed=False, is_pro=pro, remaining=0, reason=reason)
                 conn.execute(
                     "UPDATE daily_usage SET messages_count = messages_count + 1 WHERE tg_user_id = ? AND day_utc = ?",
@@ -392,11 +442,11 @@ class EntitlementStore:
 
             return {"status": "ignored", "event_type": event_type}
 
-    def redeem_activation_token(self, tg_user_id: int, raw_arg: str) -> tuple[bool, str]:
+    def redeem_activation_token(self, tg_user_id: int, raw_arg: str, lang: str = "ru") -> tuple[bool, str]:
         """Redeem `/start sub_<token>` and bind Pro access to tg_user_id."""
         token = raw_arg.removeprefix("sub_").strip()
         if not token:
-            return False, "Некорректная ссылка активации."
+            return False, ("Некорректная ссылка активации." if lang == "ru" else "Invalid activation link.")
         now = _utc_now().isoformat()
         with self._lock, self._connect() as conn:
             self._ensure_user(conn, tg_user_id)
@@ -409,13 +459,13 @@ class EntitlementStore:
                 (token,),
             ).fetchone()
             if not row:
-                return False, "Токен активации не найден. Проверь ссылку из письма или напиши в поддержку."
+                return False, ("Токен активации не найден. Проверь ссылку из письма или напиши в поддержку." if lang == "ru" else "Activation token not found. Please check your link or contact support.")
             if row["token_redeemed"] == 1:
                 if row["tg_user_id"] == tg_user_id:
-                    return True, "Твоя Pro-подписка уже активна!"
-                return False, "Эта ссылка активации уже была использована."
+                    return True, ("Твоя Pro-подписка уже активна!" if lang == "ru" else "Your Kristina Pro subscription is already active! ✨")
+                return False, ("Эта ссылка активации уже была использована." if lang == "ru" else "This activation link has already been used.")
             if row["status"] != "active" or row["expires_at"] <= now:
-                return False, "Срок действия этой подписки уже истёк."
+                return False, ("Срок действия этой подписки уже истёк." if lang == "ru" else "This subscription has expired.")
 
             conn.execute(
                 """
@@ -425,8 +475,12 @@ class EntitlementStore:
                 """,
                 (tg_user_id, now, row["id"]),
             )
+            if lang != "ru":
+                return True, (
+                    "Kristina Pro is now active! ✨\n"
+                    "Enjoy up to 200 messages/day, the Morning Dream Diary (/dream), and proactive messages."
+                )
             return True, (
                 "Pro-подписка активирована! ✨\n"
-                "Теперь тебе доступны безлимитный чат, голосовые сообщения (/tts), "
-                "все агенты (/agent) и проактивные сообщения от Кристины."
+                "Теперь тебе доступны до 200 сообщений в день, утренний «Дневник снов» (/dream) и проактивные сообщения."
             )

@@ -39,7 +39,10 @@ from kristina_brain import (
 )
 from dream_diary import DreamDiaryStore, register_dream_handlers
 from kristina_sfw_billing import (
-    AGE_GATE_TEXT,
+    AGE_GATE_TEXT,  # KRISTINA_MULTILINGUAL_V1
+    AGE_GATE_TEXT_EN,
+    detect_user_lang,
+    landing_url_for_lang,
     LANDING_URL,
     SFW_FLIRT_SYSTEM_PROMPT,
     EntitlementStore,
@@ -348,14 +351,18 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
                         if not _tick_wants_send(tick):
                             continue
                         world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id)
-                        sys_prompt = (
-                            SFW_FLIRT_SYSTEM_PROMPT
-                            + _format_brain_context(tick, world_ctx)
-                            + "\n\n[Инициатива: ты сама пишешь собеседнику первой после паузы. Напиши тёплое, живое, ненавязчивое сообщение (2–4 предложения), мягко вспомнив что-то из прошлых разговоров.]"
+                        last_user_txt = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
+                        p_lang = detect_user_lang(None, last_user_txt)
+                        init_note = (
+                            "\n\n[Инициатива: ты сама пишешь собеседнику первой после паузы строго на языке его прошлых реплик. Напиши тёплое, живое сообщение (2–4 предложения), мягко вспомнив деталь из прошлых разговоров.]"
+                            if p_lang == "ru"
+                            else "\n\n[Initiative: you are reaching out first after a pause strictly in the exact language of the user's messages. Write a warm, natural, slightly playful message (2–4 sentences) recalling a detail from earlier.]"
                         )
+                        trig = {"role": "user", "content": "[Напиши мне первой прямо сейчас.]" if p_lang == "ru" else "[Reach out to me first right now in my language.]"}
+                        sys_prompt = SFW_FLIRT_SYSTEM_PROMPT + _format_brain_context(tick, world_ctx) + init_note
                         proactive_text = await _call_llm(
-                            [{"role": "system", "content": sys_prompt}, *recent],
-                            max_tokens=1200,
+                            [{"role": "system", "content": sys_prompt}, *recent, trig],
+                            max_tokens=2500,
                         )
                         await application.bot.send_message(chat_id=user_id, text=proactive_text)
                         HISTORY.append(user_id, "assistant", proactive_text)
@@ -468,16 +475,21 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.effective_message
     if not user or not msg:
         return
+    lang = detect_user_lang(user.language_code)
 
     if context.args and context.args[0].startswith("sub_"):
-        _, activation_msg = STORE.redeem_activation_token(user.id, context.args[0])
+        _, activation_msg = STORE.redeem_activation_token(user.id, context.args[0], lang=lang)
         await msg.reply_text(activation_msg)
 
     if not STORE.is_age_verified(user.id):
-        kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("Мне уже есть 18 лет", callback_data="age_confirm_18")]]
-        )
-        await msg.reply_text(AGE_GATE_TEXT, reply_markup=kb)
+        btn_lbl = "Мне уже есть 18 лет" if lang == "ru" else "I am 18 or older"
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(btn_lbl, callback_data="age_confirm_18")]])
+        await msg.reply_text(AGE_GATE_TEXT if lang == "ru" else AGE_GATE_TEXT_EN, reply_markup=kb)
+        return
+
+    if lang != "ru":
+        tier_en = "Pro ✨ (Unlimited rhythm & Morning Dream Diary)" if STORE.is_pro(user.id) else "Free (15 messages/day)"
+        await msg.reply_text(f"Hey! Glad you're here. Your plan: {tier_en}.\nTell me how your day is going — I'll remember every detail.")
         return
 
     tier = "Pro ✨ (безлимит и проактивность)" if STORE.is_pro(user.id) else "Free (15 сообщений/день)"
@@ -492,10 +504,14 @@ async def age_confirm_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if not query or not query.from_user:
         return
     await query.answer()
+    lang = detect_user_lang(query.from_user.language_code)
     STORE.set_age_verified(query.from_user.id)
-    await query.edit_message_text(
+    welcome = (
         "Отлично, добро пожаловать ✨ Напиши мне, как проходит твой день — я всё запомню."
+        if lang == "ru"
+        else "Welcome in ✨ Tell me how your day is going — or send a voice note, I understand both."
     )
+    await query.edit_message_text(welcome)
 
 
 async def tts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -532,6 +548,14 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     brain_state = f"Brain Kristina Core: активен 🧠 (chat: {LLM_MODEL}, appraisal: {APPRAISAL_LLM_MODEL})" if BRAIN_ENGINE is not None else "Brain Kristina Core: выключен"
     tts_state = (f"вкл 🎙️ ({ELEVENLABS_MODEL_ID})" if HISTORY.is_tts_enabled(user.id) else "выкл (/tts on)") if TTS_FEATURE_ENABLED else "скоро ✨"
+    lang = detect_user_lang(user.language_code)
+    if lang != "ru":
+        url_en = landing_url_for_lang(LANDING_URL, "en")
+        if STORE.is_pro(user.id):
+            await msg.reply_text(f"Your Kristina Pro plan is active ✨\nBrain Kristina Core: active 🧠 ({LLM_MODEL})\nMorning Dream Diary & Proactive mode: ON")
+        else:
+            await msg.reply_text(f"Current plan: Free (15 msgs/day).\nBrain Kristina Core: active 🧠\nUpgrade to Pro: {url_en}")
+        return
     if STORE.is_pro(user.id):
         await msg.reply_text(f"Твоя Pro-подписка активна ✨\n{brain_state}\nГолос: {tts_state}\nПроактивность + 12 режимов: вкл")
     else:
@@ -544,8 +568,9 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     msg = update.effective_message
     if user and msg:
+        lang = detect_user_lang(user.language_code)
         HISTORY.clear(user.id)
-        await msg.reply_text("Контекст текущей сессии очищен.")
+        await msg.reply_text("Контекст текущей сессии очищен." if lang == "ru" else "Current session context cleared.")
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -554,19 +579,19 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not user or not msg or not msg.text:
         return
 
+    lang = detect_user_lang(user.language_code, msg.text)
     if not STORE.is_age_verified(user.id):
-        kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("Мне уже есть 18 лет", callback_data="age_confirm_18")]]
-        )
-        await msg.reply_text(AGE_GATE_TEXT, reply_markup=kb)
+        btn_lbl = "Мне уже есть 18 лет" if lang == "ru" else "I am 18 or older"
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(btn_lbl, callback_data="age_confirm_18")]])
+        await msg.reply_text(AGE_GATE_TEXT if lang == "ru" else AGE_GATE_TEXT_EN, reply_markup=kb)
         return
 
-    safe_reply = check_sfw_input(msg.text)
+    safe_reply = check_sfw_input(msg.text, lang=lang)
     if safe_reply:
         await msg.reply_text(safe_reply)
         return
 
-    quota = STORE.check_and_consume_quota(user.id, action="chat")
+    quota = STORE.check_and_consume_quota(user.id, action="chat", lang=lang)
     if not quota.allowed:
         await msg.reply_text(quota.reason)
         return
@@ -579,7 +604,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         reply, dominant_emotion = await generate_reply(user.id, update.update_id, msg.text)
     except Exception:
         logger.exception("LLM generation failed for user %s", user.id)
-        reply = "Чуть задумалась и потеряла нить — повтори, пожалуйста, ещё раз?"
+        reply = ("Чуть задумалась и потеряла нить — повтори, пожалуйста, ещё раз?" if detect_user_lang(user.language_code, getattr(msg, "text", "") or "") == "ru" else "Lost my train of thought for a second — say that again? ✨")
 
     await msg.reply_text(reply)
 
@@ -606,7 +631,7 @@ async def transcribe_voice_bytes(ogg_bytes: bytes) -> str:
         raise RuntimeError("ELEVENLABS_API_KEY is not configured for STT")
     url = f"{ELEVENLABS_BASE_URL}/v1/speech-to-text"
     files = {"file": ("voice.ogg", ogg_bytes, "audio/ogg")}
-    data = {"model_id": "scribe_v2", "language_code": "ru"}
+    data = {"model_id": "scribe_v2"}
     async with httpx.AsyncClient(timeout=45.0, follow_redirects=True) as client:
         resp = await client.post(
             url,
@@ -662,10 +687,10 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     try:
-        reply, _ = await generate_reply(user.id, update.update_id, f"[Голосовое сообщение пользователя]: {transcript}")
+        reply, _ = await generate_reply(user.id, update.update_id, (f"[Голосовое сообщение пользователя]: {transcript}" if detect_user_lang(user.language_code, transcript) == "ru" else f"[User voice message]: {transcript}"))
     except Exception:
         logger.exception("LLM generation failed for voice user %s", user.id)
-        reply = "Чуть задумалась и потеряла нить — повтори, пожалуйста, ещё раз?"
+        reply = ("Чуть задумалась и потеряла нить — повтори, пожалуйста, ещё раз?" if detect_user_lang(user.language_code, getattr(msg, "text", "") or "") == "ru" else "Lost my train of thought for a second — say that again? ✨")
 
     await msg.reply_text(reply)
 
