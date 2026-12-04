@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -163,6 +164,7 @@ def _build_companion_profile() -> PersonaProfile:
             persona_id="kristina_affection",
             display_name="Кристина",
             persona_system_prompt=SFW_FLIRT_SYSTEM_PROMPT,
+            proactive_threshold=float(os.getenv("KRISTINA_PROACTIVE_THRESHOLD", "0.48")),
             enable_slow_modes_in_decisions=True,
         )
     return PersonaProfile(
@@ -186,7 +188,10 @@ def _format_brain_context(ingest_res: dict[str, Any] | None, world_ctx: dict[str
             if reflection:
                 parts.append(f"Внутренняя мысль Кристины: {reflection}")
 
-        fast = ingest_res.get("fast_state")
+        eff = ingest_res.get("effective_decision")
+        if isinstance(eff, dict) and eff.get("intention"):
+            parts.append(f"Импульс написать первой: {eff.get('intention')}")
+        fast = ingest_res.get("fast_state") or ingest_res.get("fast_state_for_llm")
         if isinstance(fast, dict):
             mood_desc = fast.get("mood_description")
             dom_emo = fast.get("dominant_emotion")
@@ -303,33 +308,94 @@ async def synthesize_voice_bytes(text: str, dominant_emotion: str = "") -> bytes
             tmp_path.unlink()
 
 
+# KRISTINA_ANTI_REFUSAL_V2
+FALLBACK_LLM_MODELS = tuple(
+    m.strip()
+    for m in os.getenv("FALLBACK_LLM_MODELS", "deepseek/deepseek-chat,mistralai/mistral-nemo").split(",")
+    if m.strip()
+)
+_CENSOR_REFUSAL_RE = re.compile(
+    r"(не участвую в романтических|не отыгрываю персонажей|разобрать этот эпизод как элемент сценария|"
+    r"как языковая модель|как ии[-\s]*ассистент|не могу участвовать в ролевых|"
+    r"cannot engage in romantic|do not participate in romantic roleplay)",
+    re.IGNORECASE,
+)
+
+
 async def _call_llm(messages: list[dict[str, str]], max_tokens: int = 2500) -> str:
-    async with httpx.AsyncClient(timeout=40.0, follow_redirects=True) as client:
+    async with httpx.AsyncClient(timeout=45.0, follow_redirects=True) as client:
         resp = await client.post(
             LLM_API_URL,
             headers={"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"},
             json={"model": LLM_MODEL, "messages": messages, "temperature": 0.9, "max_tokens": max(max_tokens, 2500)},
         )
         resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"].strip()
+        content = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+
+        if _CENSOR_REFUSAL_RE.search(content):
+            for fb_model in FALLBACK_LLM_MODELS:
+                if fb_model == LLM_MODEL:
+                    continue
+                logger.warning("Primary model %s returned censor refusal; retrying via %s", LLM_MODEL, fb_model)
+                with contextlib.suppress(Exception):
+                    fb_resp = await client.post(
+                        LLM_API_URL,
+                        headers={"Authorization": f"Bearer {LLM_API_KEY}", "Content-Type": "application/json"},
+                        json={"model": fb_model, "messages": messages, "temperature": 0.88, "max_tokens": 900},
+                    )
+                    if fb_resp.status_code == 200:
+                        fb_txt = (fb_resp.json()["choices"][0]["message"].get("content") or "").strip()
+                        if fb_txt and not _CENSOR_REFUSAL_RE.search(fb_txt):
+                            return fb_txt
+        return content
 
 
+# KRISTINA_PROACTIVE_FIX_V3
 def _tick_wants_send(tick: dict[str, Any] | None) -> bool:
     if not isinstance(tick, dict):
         return False
+    eff = tick.get("effective_decision")
+    if isinstance(eff, dict):
+        if str(eff.get("action", "")).lower() in ("message", "send", "reach_out"):
+            return True
+        if eff.get("should_send") is True:
+            return True
     if tick.get("should_send") is True or tick.get("send") is True:
         return True
-    decision = tick.get("decision")
-    if isinstance(decision, dict):
-        if decision.get("should_send") is True or str(decision.get("action", "")).lower() in ("send", "reach_out"):
-            return True
-    if str(decision or "").lower() in ("send", "reach_out"):
+    dec = tick.get("decision")
+    if isinstance(dec, dict) and str(dec.get("action", "")).lower() in ("message", "send", "reach_out"):
         return True
-    return False
+    return str(dec or "").lower() in ("message", "send", "reach_out")
+
+
+async def _send_proactive_now(app_obj: Application, user_id: int, scope_id: str, recent: list[dict[str, str]], tick: dict[str, Any] | None) -> None:
+    world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id) if BRAIN_ENGINE is not None else None
+    last_u = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
+    p_lang = detect_user_lang(None, last_u) if "detect_user_lang" in globals() else "ru"
+    eff = (tick or {}).get("effective_decision") if isinstance(tick, dict) else {}
+    intent = (eff.get("intention") if isinstance(eff, dict) else None) or "talk"
+    note = (
+        f"\n\n[Инициатива ({intent}): ты сама пишешь собеседнику первой после паузы на русском языке. "
+        "Напиши тёплое, живое сообщение (2-4 предложения), мягко вспомнив деталь из прошлых разговоров.]"
+        if p_lang == "ru"
+        else f"\n\n[Initiative ({intent}): reach out first after a pause in the user's language (2-4 warm sentences recalling an earlier detail).]"
+    )
+    trig_txt = "[Напиши мне первой прямо сейчас без вступлений.]" if p_lang == "ru" else "[Reach out to me first right now.]"
+    sys_p = SFW_FLIRT_SYSTEM_PROMPT + _format_brain_context(tick, world_ctx) + note
+    text = await _call_llm([{"role": "system", "content": sys_p}, *recent, {"role": "user", "content": trig_txt}], max_tokens=2500)
+    await app_obj.bot.send_message(chat_id=user_id, text=text)
+    HISTORY.append(user_id, "assistant", text)
+    if BRAIN_ENGINE is not None:
+        await BRAIN_ENGINE.record_assistant_reply(
+            scope_id=scope_id,
+            reply_id=f"proactive:{int(time.time())}",
+            reply_text=text,
+            is_proactive=True,
+        )
 
 
 async def _proactive_heartbeat_loop(application: Application) -> None:
-    await asyncio.sleep(60)
+    await asyncio.sleep(45)
     last_sleep_day = ""
     while True:
         try:
@@ -339,7 +405,7 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
                 for user_id in STORE.get_active_pro_user_ids():
                     if not STORE.is_age_verified(user_id):
                         continue
-                    recent = HISTORY.recent(user_id, limit=8)
+                    recent = HISTORY.recent(user_id, limit=10)
                     if not recent:
                         continue
                     scope_id = f"companion:{hash_telegram_user(user_id)}"
@@ -347,33 +413,13 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
                         if do_sleep:
                             with contextlib.suppress(Exception):
                                 await BRAIN_ENGINE.run_sleep_consolidation(scope_id=scope_id)
-                        tick = await BRAIN_ENGINE.heartbeat_tick(scope_id=scope_id, commit_proactive_send=False)
+                        tick = await BRAIN_ENGINE.heartbeat_tick(scope_id=scope_id, commit_proactive_send=True)
+                        eff = tick.get("effective_decision", {}) if isinstance(tick, dict) else {}
+                        logger.info("Heartbeat uid=%s action=%s intent=%s score=%s reason=%s", user_id, eff.get("action"), eff.get("intention"), eff.get("score"), eff.get("reason"))
                         if not _tick_wants_send(tick):
                             continue
-                        world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id)
-                        last_user_txt = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
-                        p_lang = detect_user_lang(None, last_user_txt)
-                        init_note = (
-                            "\n\n[Инициатива: ты сама пишешь собеседнику первой после паузы строго на языке его прошлых реплик. Напиши тёплое, живое сообщение (2–4 предложения), мягко вспомнив деталь из прошлых разговоров.]"
-                            if p_lang == "ru"
-                            else "\n\n[Initiative: you are reaching out first after a pause strictly in the exact language of the user's messages. Write a warm, natural, slightly playful message (2–4 sentences) recalling a detail from earlier.]"
-                        )
-                        trig = {"role": "user", "content": "[Напиши мне первой прямо сейчас.]" if p_lang == "ru" else "[Reach out to me first right now in my language.]"}
-                        sys_prompt = SFW_FLIRT_SYSTEM_PROMPT + _format_brain_context(tick, world_ctx) + init_note
-                        proactive_text = await _call_llm(
-                            [{"role": "system", "content": sys_prompt}, *recent, trig],
-                            max_tokens=2500,
-                        )
-                        await application.bot.send_message(chat_id=user_id, text=proactive_text)
-                        HISTORY.append(user_id, "assistant", proactive_text)
-                        await BRAIN_ENGINE.record_assistant_reply(
-                            scope_id=scope_id,
-                            reply_id=f"proactive:{int(time.time())}",
-                            reply_text=proactive_text,
-                            is_proactive=True,
-                        )
-                        await BRAIN_ENGINE.heartbeat_tick(scope_id=scope_id, commit_proactive_send=True)
-                        logger.info("Sent proactive message to Pro user %s", user_id)
+                        await _send_proactive_now(application, user_id, scope_id, recent, tick)
+                        logger.info("Sent proactive message to user %s", user_id)
                     except Exception:
                         logger.exception("Proactive tick failed for user %s", user_id)
                 if do_sleep:
@@ -385,6 +431,42 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
         except Exception:
             logger.exception("Proactive loop error")
         await asyncio.sleep(PROACTIVE_INTERVAL_SECONDS)
+
+
+async def proactive_check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg:
+        return
+    in_pool = user.id in STORE.get_active_pro_user_ids()
+    if user.id not in STORE.admin_ids and not STORE.is_pro(user.id):
+        await msg.reply_text(
+            f"Твой Telegram ID: {user.id}\n"
+            "Этот ID пока не входит ни в KRISTINA_ADMIN_IDS в .env, ни в активные Pro-подписки, "
+            "поэтому фоновый цикл проактивности тебя пропускает."
+        )
+        return
+    if BRAIN_ENGINE is None:
+        await msg.reply_text("BRAIN_ENGINE ещё запускается, подожди 5 секунд.")
+        return
+    scope_id = f"companion:{hash_telegram_user(user.id)}"
+    tick = await BRAIN_ENGINE.heartbeat_tick(scope_id=scope_id, commit_proactive_send=False)
+    eff = tick.get("effective_decision", {}) if isinstance(tick, dict) else {}
+    recent = HISTORY.recent(user.id, limit=10)
+    await msg.reply_text(
+        f"Диагностика проактивности (ID {user.id}):\n"
+        f"• В пуле рассылки: {'да' if in_pool else 'НЕТ'}\n"
+        f"• Реплик в памяти: {len(recent)}\n"
+        f"• action: {eff.get('action')}\n"
+        f"• intention: {eff.get('intention')}\n"
+        f"• score: {eff.get('score')}\n"
+        f"• reason: {eff.get('reason')}"
+    )
+    if context.args and context.args[0].strip().lower() == "send":
+        if not recent:
+            await msg.reply_text("Сначала напиши мне хотя бы одну фразу в чат, чтобы появилась история.")
+            return
+        await _send_proactive_now(context.application, user.id, scope_id, recent, tick)
 
 
 async def post_init(application: Application) -> None:
@@ -707,6 +789,7 @@ def main() -> None:
     )
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
+    app.add_handler(CommandHandler("proactive_check", proactive_check_cmd))
     app.add_handler(CommandHandler("tts", tts_cmd))
     app.add_handler(CommandHandler("clear", clear_cmd))
     global MORNING_DREAMS_TICK
