@@ -6,3 +6,6 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 logs/
+backups/
+data/*.sqlite3*
+*.sqlite3*

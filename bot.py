@@ -77,7 +77,11 @@ ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_v3")
 ELEVENLABS_BASE_URL = os.getenv("ELEVENLABS_BASE_URL", "https://api.elevenlabs.io").rstrip("/")
 PROACTIVE_INTERVAL_SECONDS = int(os.getenv("PROACTIVE_INTERVAL_SECONDS", "1800"))
 
+from stars_billing import attach_to_entitlement_store, create_service_from_env, register_ptb_handlers
+
 STORE = EntitlementStore()
+STARS_SERVICE = create_service_from_env()
+attach_to_entitlement_store(STORE, STARS_SERVICE)
 DREAM_STORE = DreamDiaryStore(DREAM_DIARY_DB)
 MORNING_DREAMS_TICK = None
 BRAIN_ENGINE: BrainEngine | None = None
@@ -675,7 +679,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     quota = STORE.check_and_consume_quota(user.id, action="chat", lang=lang)
     if not quota.allowed:
-        await msg.reply_text(quota.reason)
+        await STARS_SERVICE.send_paywall_prompt(chat_id=msg.chat_id, user_id=user.id, lang=lang)
         return
 
     with contextlib.suppress(Exception):
@@ -742,9 +746,10 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await msg.reply_text("Голосовое чуть длинновато — расскажи покороче (до 3 минут), я внимательно слушаю ✨")
         return
 
-    quota = STORE.check_and_consume_quota(user.id, action="chat")
+    v_lang = detect_user_lang(user.language_code, "")
+    quota = STORE.check_and_consume_quota(user.id, action="chat", lang=v_lang)
     if not quota.allowed:
-        await msg.reply_text(quota.reason)
+        await STARS_SERVICE.send_paywall_prompt(chat_id=msg.chat_id, user_id=user.id, lang=v_lang)
         return
 
     with contextlib.suppress(Exception):
@@ -787,6 +792,7 @@ def main() -> None:
         .post_shutdown(post_shutdown)
         .build()
     )
+    register_ptb_handlers(app, STARS_SERVICE)
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(CommandHandler("proactive_check", proactive_check_cmd))
