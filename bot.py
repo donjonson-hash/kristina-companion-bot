@@ -77,7 +77,13 @@ ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_v3")
 ELEVENLABS_BASE_URL = os.getenv("ELEVENLABS_BASE_URL", "https://api.elevenlabs.io").rstrip("/")
 PROACTIVE_INTERVAL_SECONDS = int(os.getenv("PROACTIVE_INTERVAL_SECONDS", "1800"))
 
-from stars_billing import attach_to_entitlement_store, create_service_from_env, register_ptb_handlers
+from stars_billing import (
+    SCENE_OPENERS,
+    attach_to_entitlement_store,
+    build_welcome_scene_view,
+    create_service_from_env,
+    register_ptb_handlers,
+)
 
 STORE = EntitlementStore()
 STARS_SERVICE = create_service_from_env()
@@ -430,6 +436,8 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
                     last_sleep_day = today
                 if MORNING_DREAMS_TICK is not None:
                     await MORNING_DREAMS_TICK()
+                with contextlib.suppress(Exception):
+                    await STARS_SERVICE.run_due_funnel_followups()
         except asyncio.CancelledError:
             break
         except Exception:
@@ -535,7 +543,7 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
             logger.exception("BrainEngine ingest/world failed for scope=%s", scope_id)
 
     brain_block = _format_brain_context(ingest_res, world_ctx)
-    system_prompt = SFW_FLIRT_SYSTEM_PROMPT + brain_block
+    system_prompt = SFW_FLIRT_SYSTEM_PROMPT + brain_block + STARS_SERVICE.pop_turn_directive(user_id)
     messages = [{"role": "system", "content": system_prompt}, *recent_history, {"role": "user", "content": text}]
     reply = await _call_llm(messages, max_tokens=2500)
 
@@ -597,7 +605,41 @@ async def age_confirm_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if lang == "ru"
         else "Welcome in ✨ Tell me how your day is going — or send a voice note, I understand both."
     )
-    await query.edit_message_text(welcome)
+    welcome_txt, welcome_kb = build_welcome_scene_view(lang)
+    await query.edit_message_text(
+        welcome_txt,
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton(b["text"], callback_data=b["callback_data"]) for b in row] for row in welcome_kb["inline_keyboard"]]
+        ),
+    )
+
+
+async def scene_pick_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not query.from_user or not query.message:
+        return
+    user = query.from_user
+    await query.answer()
+    with contextlib.suppress(Exception):
+        await query.edit_message_reply_markup(reply_markup=None)
+    lang = detect_user_lang(user.language_code, "")
+    if not STORE.is_age_verified(user.id):
+        STORE.set_age_verified(user.id)
+    scene_key = (query.data or "").split(":", 1)[1] if ":" in (query.data or "") else "jazz_bar"
+    opener_map = SCENE_OPENERS.get(scene_key) or SCENE_OPENERS["jazz_bar"]
+    opener_text = opener_map["en" if lang == "en" else "ru"]
+    quota = STORE.check_and_consume_quota(user.id, action="chat", lang=lang)
+    if not quota.allowed:
+        await STARS_SERVICE.send_paywall_prompt(chat_id=query.message.chat_id, user_id=user.id, lang=lang)
+        return
+    with contextlib.suppress(Exception):
+        await context.bot.send_chat_action(chat_id=query.message.chat_id, action=ChatAction.TYPING)
+    try:
+        reply, _ = await generate_reply(user.id, update.update_id, opener_text)
+    except Exception:
+        logger.exception("Scene opener LLM failed for user %s", user.id)
+        return
+    await query.message.reply_text(reply + STARS_SERVICE.pop_turn_footer(user.id))
 
 
 async def tts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -692,7 +734,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         logger.exception("LLM generation failed for user %s", user.id)
         reply = ("Чуть задумалась и потеряла нить — повтори, пожалуйста, ещё раз?" if detect_user_lang(user.language_code, getattr(msg, "text", "") or "") == "ru" else "Lost my train of thought for a second — say that again? ✨")
 
-    await msg.reply_text(reply)
+    await msg.reply_text(reply + STARS_SERVICE.pop_turn_footer(user.id))
 
     if TTS_FEATURE_ENABLED and HISTORY.is_tts_enabled(user.id):
         tts_q = STORE.check_and_consume_quota(user.id, action="tts")
@@ -779,7 +821,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         logger.exception("LLM generation failed for voice user %s", user.id)
         reply = ("Чуть задумалась и потеряла нить — повтори, пожалуйста, ещё раз?" if detect_user_lang(user.language_code, getattr(msg, "text", "") or "") == "ru" else "Lost my train of thought for a second — say that again? ✨")
 
-    await msg.reply_text(reply)
+    await msg.reply_text(reply + STARS_SERVICE.pop_turn_footer(user.id))
 
 
 def main() -> None:
@@ -810,6 +852,7 @@ def main() -> None:
         landing_url=LANDING_URL,
     )
     app.add_handler(CallbackQueryHandler(age_confirm_cb, pattern=r"^age_confirm_18$"))
+    app.add_handler(CallbackQueryHandler(scene_pick_cb, pattern=r"^scene_pick:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     logger.info("Starting Kristina SFW Companion (18+) with full BrainEngine v1.5.2...")
