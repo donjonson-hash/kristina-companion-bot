@@ -1,12 +1,12 @@
-"""Lightweight Lava.top webhook receiver for @krististigai_bot (stdlib HTTP server, zero extra deps).
+"""Lightweight Lava.top webhook receiver for @kristinaffection_bot + BrainEngine B2B Cloud.
 
-Run alongside `bot.py` on Timeweb (behind Nginx/Caddy HTTPS) or port the POST handler to Cloudflare Workers.
-Environment variables:
-  LAVA_WEBHOOK_SECRET        - Secret configured in Lava.top Integrations -> Webhooks (header X-Api-Key)
-  KRISTINA_ENTITLEMENTS_DB   - Shared SQLite WAL path (default: database/kristina_entitlements.db)
-  KRISTINA_BOT_USERNAME      - Bot handle without @ (default: krististigai_bot)
-  LAVA_WEBHOOK_HOST          - Bind host (default: 127.0.0.1)
-  LAVA_WEBHOOK_PORT          - Bind port (default: 8091)
+Routes:
+  GET  /health               - Service health check
+  POST /webhook/lava         - Unified Lava.top webhook (routes BrainEngine offers to BrainEngineLavaBridge,
+                               all other offers untouched to B2C EntitlementStore)
+  POST /webhook/brainengine  - Dedicated BrainEngine B2B Lava.top webhook endpoint
+  GET  /brainengine/claim    - Self-serve one-time API key claim & rotation portal
+  POST /brainengine/claim    - JSON API to claim or rotate `be_live_...` key via (email + contractId)
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import logging
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from brainengine_lava_bridge import CLAIM_PORTAL_HTML, BrainEngineLavaBridge
 from kristina_sfw_billing import EntitlementStore, verify_lava_webhook_secret
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -24,6 +25,7 @@ logger = logging.getLogger("lava_webhook")
 
 WEBHOOK_SECRET = os.getenv("LAVA_WEBHOOK_SECRET", "")
 STORE = EntitlementStore()
+BRAIN_BRIDGE = BrainEngineLavaBridge()
 
 
 def _extract_event_id(payload: dict, raw_body: bytes) -> str:
@@ -36,6 +38,15 @@ def _extract_event_id(payload: dict, raw_body: bytes) -> str:
 
 
 class LavaWebhookHandler(BaseHTTPRequestHandler):
+    def _client_ip(self) -> str:
+        cf_ip = (self.headers.get("CF-Connecting-IP") or "").strip()
+        if cf_ip:
+            return cf_ip
+        xff = (self.headers.get("X-Forwarded-For") or "").split(",", 1)[0].strip()
+        if xff:
+            return xff
+        return str(self.client_address[0]) if self.client_address else "unknown"
+
     def _send_json(self, status_code: int, body: dict) -> None:
         encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
@@ -44,20 +55,58 @@ class LavaWebhookHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
+    def _send_html(self, status_code: int, html_text: str) -> None:
+        encoded = html_text.encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
     def do_GET(self) -> None:  # noqa: N802
-        if self.path.rstrip("/") == "/health":
-            self._send_json(200, {"ok": True, "service": "kristina-lava-webhook"})
+        clean_path = self.path.split("?", 1)[0].rstrip("/")
+        if clean_path == "/health":
+            self._send_json(200, {"ok": True, "service": "kristina-lava-webhook", "b2b_bridge": True})
+            return
+        if clean_path == "/brainengine/claim":
+            self._send_html(200, CLAIM_PORTAL_HTML)
             return
         self._send_json(404, {"error": "not_found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        if self.path.rstrip("/") != "/webhook/lava":
+        clean_path = self.path.split("?", 1)[0].rstrip("/")
+
+        if clean_path == "/brainengine/claim":
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length > 16_384:
+                    self._send_json(413, {"error": "payload_too_large"})
+                    return
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            except (ValueError, UnicodeDecodeError):
+                self._send_json(400, {"error": "invalid_json"})
+                return
+
+            status_code, resp_body = BRAIN_BRIDGE.claim_or_rotate_key(
+                email=str(body.get("email") or ""),
+                contract_id=str(body.get("contract_id") or ""),
+                client_ip=self._client_ip(),
+                rotate=bool(body.get("rotate", False)),
+            )
+            self._send_json(status_code, resp_body)
+            return
+
+        if clean_path not in ("/webhook/lava", "/webhook/brainengine"):
             self._send_json(404, {"error": "not_found"})
             return
 
-        provided_secret = self.headers.get("X-Api-Key") or self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        provided_secret = (
+            self.headers.get("X-Api-Key")
+            or self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        )
         if not verify_lava_webhook_secret(provided_secret, WEBHOOK_SECRET):
-            logger.warning("Rejected Lava.top webhook with invalid secret")
+            logger.warning("Rejected Lava.top webhook with invalid secret on %s", clean_path)
             self._send_json(403, {"error": "invalid_signature"})
             return
 
@@ -74,15 +123,49 @@ class LavaWebhookHandler(BaseHTTPRequestHandler):
         product = payload.get("product") or {}
         email = str(buyer.get("email") or payload.get("email") or "")
         offer_id = str(product.get("id") or payload.get("offerId") or "")
+        product_title = str(product.get("title") or payload.get("productTitle") or "")
+        contract_id = str(payload.get("contractId") or payload.get("id") or "")
         event_id = _extract_event_id(payload, raw_body)
 
+        matched_b2b_plan = BRAIN_BRIDGE.resolve_b2b_plan(
+            offer_id,
+            product_title,
+            force_b2b=(clean_path == "/webhook/brainengine"),
+        )
+        if matched_b2b_plan is not None:
+            try:
+                b2b_res = BRAIN_BRIDGE.process_webhook(
+                    event_id=event_id,
+                    event_type=event_type,
+                    contract_id=contract_id,
+                    email=email,
+                    offer_id=offer_id,
+                    product_title=product_title,
+                    plan=matched_b2b_plan,
+                )
+            except Exception as exc:
+                logger.error("BrainEngine B2B webhook error (%s): %s", event_id, exc)
+                self._send_json(502, {"error": "control_plane_provisioning_failed", "detail": str(exc)})
+                return
+
+            logger.info(
+                "Processed BrainEngine B2B Lava webhook event=%s type=%s plan=%s result=%s",
+                event_id,
+                event_type,
+                matched_b2b_plan,
+                b2b_res.get("status"),
+            )
+            self._send_json(200, b2b_res)
+            return
+
+        # Default: untouched B2C @kristinaffection_bot entitlement flow
         result = STORE.record_lava_webhook(
             event_id=event_id,
             event_type=event_type,
             email=email,
             offer_id=offer_id,
         )
-        logger.info("Processed Lava webhook event=%s type=%s result=%s", event_id, event_type, result.get("status"))
+        logger.info("Processed B2C Lava webhook event=%s type=%s result=%s", event_id, event_type, result.get("status"))
         self._send_json(200, result)
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
@@ -95,7 +178,7 @@ def main() -> None:
     host = os.getenv("LAVA_WEBHOOK_HOST", "127.0.0.1")
     port = int(os.getenv("LAVA_WEBHOOK_PORT", "8091"))
     server = ThreadingHTTPServer((host, port), LavaWebhookHandler)
-    logger.info("Lava.top webhook server listening on http://%s:%d/webhook/lava", host, port)
+    logger.info("Lava.top webhook server (B2C + BrainEngine B2B) listening on http://%s:%d", host, port)
     server.serve_forever()
 
 
