@@ -181,11 +181,13 @@ async def compose_dream_message(
     fallback_lang: str = "ru",
     sleep_report: Mapping[str, Any] | None = None,
     draft_line: str = "",
+    save_sleep_report: Callable[[str, Mapping[str, Any]], None] | None = None,
 ) -> tuple[str, str]:
     """Generate personalized SFW dream text + matched scene tag.
 
     sleep_report — отчёт ночной консолидации за сегодня, если она уже выполнялась (тогда
-    повторно она не запускается); draft_line — строка о тексте, над которым работает Кристина.
+    повторно она не запускается); draft_line — строка о тексте, над которым работает Кристина;
+    save_sleep_report(scope_id, report) — сохраняет отчёт, если консолидацию пришлось выполнить здесь.
     """
     scope_id = f"companion:{hash_telegram_user(user_id)}"
     dream_material = ""
@@ -194,6 +196,9 @@ async def compose_dream_message(
             report = sleep_report
             if report is None:
                 report = await brain_engine.run_sleep_consolidation(scope_id=scope_id)
+                if save_sleep_report is not None:
+                    with contextlib.suppress(Exception):
+                        save_sleep_report(scope_id, report)
             deviations = await mode_deviations(brain_engine, scope_id)
             dream_material = dream_material_block(dream_material_lines(report, deviations, draft_line))
         except Exception:
@@ -287,11 +292,14 @@ def register_dream_handlers(
     landing_url: str,
     get_sleep_report: Callable[[str], Mapping[str, Any] | None] | None = None,
     get_draft_line: Callable[[], Awaitable[str]] | None = None,
+    save_sleep_report: Callable[[str, Mapping[str, Any]], None] | None = None,
 ) -> Callable[[], Awaitable[None]]:
     """Register `/dream` + admin `/adddream` video uploader and return morning tick coroutine.
 
     get_sleep_report(scope_id) — сегодняшний отчёт ночной консолидации, если бот его уже получил;
-    get_draft_line() — строка о тексте, над которым работает Кристина. Оба необязательны.
+    get_draft_line() — строка о тексте, над которым работает Кристина;
+    save_sleep_report(scope_id, report) — сохранить отчёт, если консолидация выполнена здесь
+    (чтобы фоновый цикл не повторил её в тот же день). Все три необязательны.
     """
 
     async def _dream_inputs(scope_id: str) -> tuple[Mapping[str, Any] | None, str]:
@@ -385,6 +393,7 @@ def register_dream_handlers(
             fallback_lang=getattr(user, 'language_code', None) or 'ru',
             sleep_report=sleep_report,
             draft_line=draft_line,
+            save_sleep_report=save_sleep_report,
         )
 
         if teaser_only:
@@ -487,6 +496,7 @@ def register_dream_handlers(
                     teaser_only=teaser_only,
                     sleep_report=sleep_report,
                     draft_line=draft_line,
+                    save_sleep_report=save_sleep_report,
                 )
                 if teaser_only:
                     is_ru_dream = detect_user_lang(None, dream_text) == "ru"

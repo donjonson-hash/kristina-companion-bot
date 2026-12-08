@@ -309,6 +309,12 @@ def _dream_setup(s: Session, monkeypatch: pytest.MonkeyPatch, pro: bool = True) 
         return "Твой активный черновик/проект «Паромы» (черновик): «Паром уходит ровно в семь.»."
 
     reports: dict[str, dict[str, Any]] = {}
+    saved: list[str] = []
+
+    def save_report(scope_id: str, report: Any) -> None:
+        saved.append(scope_id)
+        reports[scope_id] = dict(report)
+
     app = _App()
     tick = dream_diary.register_dream_handlers(
         app,
@@ -321,9 +327,10 @@ def _dream_setup(s: Session, monkeypatch: pytest.MonkeyPatch, pro: bool = True) 
         landing_url="https://example.test",
         get_sleep_report=reports.get,
         get_draft_line=draft_line,
+        save_sleep_report=save_report,
     )
     return SimpleNamespace(tick=tick, app=app, history=history, prompts=prompts, reports=reports,
-                           consolidations=consolidations, module=dream_diary)
+                           consolidations=consolidations, module=dream_diary, saved=saved)
 
 
 def test_morning_dream_goes_to_the_calm_user_and_skips_the_one_she_needs_space_from(
@@ -397,5 +404,26 @@ def test_dream_command_is_declined_gently_while_she_needs_space(monkeypatch: pyt
 
             assert replies == [env.module.DREAM_KEPT_PRIVATE_RU]
             assert env.prompts == [] and env.app.sent == []
+
+    asyncio.run(run())
+
+
+def test_consolidation_done_for_a_dream_is_saved_and_not_repeated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Если консолидацию пришлось выполнить ради сна, отчёт сохраняется — повторно за день она не идёт."""
+
+    async def run() -> None:
+        async with Session(MORNING - timedelta(hours=10)) as s:
+            uid = 606
+            scope = f"companion:{hash_telegram_user(uid)}"
+            await s.say("warmth", 0.9, scope)
+            env = _dream_setup(s, monkeypatch, pro=False)
+            env.history.append(uid, "user", "вчерашняя реплика")
+            s.clock.advance(hours=10)
+
+            await env.tick()
+            assert [chat for chat, _ in env.app.sent] == [uid]
+            assert env.consolidations == [scope]  # отчёта не было — консолидация выполнена здесь
+            assert env.saved == [scope]
+            assert env.reports[scope].get("dream_seed") is not None
 
     asyncio.run(run())
