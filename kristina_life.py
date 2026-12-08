@@ -9,6 +9,11 @@
   это ощущается Кристине. Исход меняет её быстрое состояние и медленные моды (радость и
   собранность, когда дописала; недовольство собой, когда застряла). Это её собственные дела:
   тепла и доверия к собеседнику они не трогают и дистанции не создают;
+- люди в её жизни: два-три постоянных человека из файла kristina_people.md; тот же
+  ежедневный вызов модели иногда рассказывает, что у кого-то из них случилось, с опорой
+  на прошлые истории, чтобы сюжеты продолжались. История хранится в слоте артефактов ядра
+  (PEOPLE_SCOPE). Хорошая новость радует, плохая заставляет волноваться за человека —
+  только быстрое состояние, отношения с собеседником не затрагиваются;
 - мысли между разговорами: ядро само планирует намерение (DurableIntention), когда тема
   зацепила Кристину; здесь оно исполняется — модель пишет, к чему Кристина пришла, и эта
   мысль попадает в следующий ответ или в проактивное сообщение.
@@ -30,6 +35,8 @@ from llm_json import extract_json_object, one_line
 logger = logging.getLogger("kristina_companion.life")
 
 LIFE_SCOPE = "kristina:life"
+PEOPLE_SCOPE = "kristina:people"
+PEOPLE_HISTORY = 4
 THOUGHT_FRESH_HOURS = 24.0
 
 # Стартовый текст «в работе», пока модель ни разу его не продвигала.
@@ -54,6 +61,22 @@ def load_biography(path: str | Path) -> str:
     except OSError:
         logger.warning("Biography file not found: %s", path)
         return ""
+
+
+def load_people(path: str | Path) -> tuple[str, tuple[str, ...]]:
+    """Описание людей из файла и их имена (первое слово строки «- Имя — …»).
+
+    Пустой результат, если файла нет: бот работает и без людей.
+    """
+    text = load_biography(path)
+    names = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("- ") and " — " in line:
+            name = line[2:].split(" — ", 1)[0].strip()
+            if name and name not in names:
+                names.append(name)
+    return text, tuple(names)
 
 
 def _draft_id(title: str) -> str:
@@ -85,17 +108,37 @@ async def current_draft_line(engine: Any) -> str:
     return draft.format_for_prompt() if draft is not None else ""
 
 
-def life_block(biography: str, draft_line: str = "", draft_day: Mapping[str, Any] | None = None) -> str:
-    """Блок system prompt с биографией, текущим текстом и тем, как с ним прошёл день.
+def life_block(
+    biography: str,
+    draft_line: str = "",
+    draft_day: Mapping[str, Any] | None = None,
+    people: str = "",
+    people_history: Sequence[Mapping[str, Any]] = (),
+) -> str:
+    """Блок system prompt с биографией, людьми, текущим текстом и тем, как прошёл её день.
 
-    draft_day — исход дня с текстом ({"outcome", "feeling"}) из advance_draft; без него строки нет.
+    draft_day — исход дня из advance_draft ({"outcome", "feeling", "people"}); people — описание
+    людей из kristina_people.md; people_history — прошлые истории людей (recent_people_stories).
     """
     lines = [biography.strip()] if biography.strip() else []
+    if people.strip():
+        lines.append("Люди в твоей жизни:\n" + people.strip())
     if draft_line.strip():
         lines.append(f"- {draft_line.strip()}")
     day_line = draft_day_line(draft_day)
     if day_line:
         lines.append(f"- {day_line}")
+    today_story = draft_day.get("people") if isinstance(draft_day, Mapping) else None
+    story_line = people_day_line(today_story)
+    if story_line:
+        lines.append(f"- {story_line}")
+    earlier = [
+        f"{one_line(item.get('who'), 40)}: {one_line(item.get('what'), 200)}"
+        for item in people_history
+        if isinstance(item, Mapping) and item != today_story and one_line(item.get("what"), 200)
+    ][:3]
+    if earlier:
+        lines.append("- Недавно у близких: " + "; ".join(earlier))
     if not lines:
         return ""
     return "\n\n" + _LIFE_HEADER + "\n" + "\n".join(lines)
@@ -104,11 +147,32 @@ def life_block(biography: str, draft_line: str = "", draft_day: Mapping[str, Any
 # ---------- ежедневное продвижение текста ----------
 
 
-def draft_update_messages(biography: str, draft: Mapping[str, str]) -> list[dict[str, str]]:
+def draft_update_messages(
+    biography: str,
+    draft: Mapping[str, str],
+    people: str = "",
+    people_history: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, str]]:
     system = (
         "Ты — Кристина. Ниже твоя биография. Ты ведёшь рабочий дневник: у тебя всегда один текст в работе.\n"
         + (biography.strip() or "Ты пишешь эссе и тревел-заметки.")
+        + (f"\nЛюди в твоей жизни:\n{people.strip()}" if people.strip() else "")
     )
+    people_part = ""
+    if people.strip():
+        history = "; ".join(
+            f"{one_line(h.get('day'), 10)} {one_line(h.get('who'), 40)}: {one_line(h.get('what'), 200)}"
+            for h in people_history
+            if isinstance(h, Mapping)
+        )
+        people_part = (
+            "- people — что сегодня случилось у кого-то из людей в твоей жизни, или null. Объект "
+            "{\"who\": \"имя из списка\", \"what\": \"одна-две фразы от первого лица, до 200 символов\", "
+            "\"tone\": \"good | bad | neutral\"}. В большинстве дней ничего особенного — тогда null. "
+            "Продолжай их истории, а не начинай каждый раз новые; не повторяй уже рассказанное. "
+            "Если текст отправлен редактору, через день-другой может прийти его ответ.\n"
+            + (f"Недавние истории: {history}.\n" if history else "")
+        )
     user = (
         f"Текст в работе: «{draft.get('title', '')}» ({draft.get('status_note', '')}). "
         f"Отрывок: «{draft.get('excerpt', '')}».\n"
@@ -120,18 +184,44 @@ def draft_update_messages(biography: str, draft: Mapping[str, str]) -> list[dict
         "- outcome — как прошёл день с текстом, строго одно из: progress (дело движется), "
         "stuck (не идёт: переписывала одно и то же, сомневается, бросила на полпути), "
         "finished (дописала и отправила редактору);\n"
-        "- feeling — одна фраза от первого лица, до 20 слов: как ей с этим сегодня.\n"
-        "Дни бывают разные: не каждый удачный, иногда текст не идёт. "
+        "- feeling — одна фраза от первого лица, до 20 слов: как ей с этим сегодня;\n"
+        + people_part
+        + "Дни бывают разные: не каждый удачный, иногда текст не идёт. "
         "Если по статусу текст уже отправлен, начни новый с другим названием (outcome — progress). "
         "Пиши по-русски, без откровенного содержания."
     )
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
-def parse_draft_update(raw: str) -> dict[str, str] | None:
-    """Разбирает ответ модели о тексте; None, если ответ непригоден (тогда текст остаётся прежним).
+PEOPLE_TONES = ("good", "bad", "neutral")
 
-    outcome без допустимого значения считается progress, feeling может быть пустым.
+
+def parse_people_story(raw: object, names: Sequence[str] = ()) -> dict[str, str] | None:
+    """История человека из её жизни: {"who", "what", "tone"} или None.
+
+    Если имена известны, who должен совпадать с одним из них — иначе модель придумала
+    нового человека, и история отбрасывается.
+    """
+    if not isinstance(raw, Mapping):
+        return None
+    who = one_line(raw.get("who"), 40)
+    what = one_line(raw.get("what"), 200)
+    if not who or not what:
+        return None
+    if names:
+        match = next((n for n in names if who.lower().startswith(n.lower())), None)
+        if match is None:
+            return None
+        who = match
+    tone = str(raw.get("tone") or "").strip().lower()
+    return {"who": who, "what": what, "tone": tone if tone in PEOPLE_TONES else "neutral"}
+
+
+def parse_draft_update(raw: str, names: Sequence[str] = ()) -> dict[str, Any] | None:
+    """Разбирает ответ модели о дне; None, если ответ непригоден (тогда текст остаётся прежним).
+
+    outcome без допустимого значения считается progress, feeling может быть пустым,
+    people — None, если у близких ничего не случилось или история непригодна.
     """
     try:
         data = extract_json_object(raw)
@@ -151,22 +241,43 @@ def parse_draft_update(raw: str) -> dict[str, str] | None:
         "status_note": status_note,
         "outcome": outcome,
         "feeling": one_line(data.get("feeling"), 160),
+        "people": parse_people_story(data.get("people"), names),
     }
 
 
-async def advance_draft(engine: Any, call_llm: CallLLM, biography: str) -> dict[str, str] | None:
+async def recent_people_stories(engine: Any, limit: int = PEOPLE_HISTORY) -> list[dict[str, str]]:
+    """Последние истории людей из её жизни, от новых к старым: {"day", "who", "what", "tone"}."""
+    stories = []
+    for item in await engine.get_artifacts(PEOPLE_SCOPE, limit=limit):
+        stories.append({
+            "day": item.updated_at.date().isoformat(),
+            "who": item.title,
+            "what": item.excerpt,
+            "tone": item.status_note,
+        })
+    return stories
+
+
+async def advance_draft(
+    engine: Any,
+    call_llm: CallLLM,
+    biography: str,
+    people: str = "",
+    people_names: Sequence[str] = (),
+) -> dict[str, Any] | None:
     """Продвигает текст «в работе» на один день и возвращает исход дня.
 
-    Возвращает {"title", "status_note", "outcome", "feeling"} или None при сбое (тогда текст
-    остаётся прежним).
+    Возвращает {"title", "status_note", "outcome", "feeling", "people"} или None при сбое (тогда
+    текст остаётся прежним). people — история кого-то из близких или None.
     """
     await ensure_seed_draft(engine)
     current = await _current_draft(engine)
     if current is None:
         return None
     snapshot = {"title": current.title, "excerpt": current.excerpt, "status_note": current.status_note}
-    raw = await call_llm(draft_update_messages(biography, snapshot), 2500)
-    update = parse_draft_update(raw)
+    history = await recent_people_stories(engine) if people.strip() else []
+    raw = await call_llm(draft_update_messages(biography, snapshot, people, history), 2500)
+    update = parse_draft_update(raw, people_names)
     if update is None:
         logger.warning("Draft update skipped: unusable LLM answer")
         return None
@@ -177,7 +288,17 @@ async def advance_draft(engine: Any, call_llm: CallLLM, biography: str) -> dict[
         excerpt=update["excerpt"],
         status_note=update["status_note"],
     )
-    return {key: update[key] for key in ("title", "status_note", "outcome", "feeling")}
+    story = update["people"]
+    if story is not None:
+        day = engine.clock.now_utc().date().isoformat()
+        await engine.save_artifact(
+            scope_id=PEOPLE_SCOPE,
+            artifact_id=f"people-{day}",
+            title=story["who"],
+            excerpt=story["what"],
+            status_note=story["tone"],
+        )
+    return {key: update[key] for key in ("title", "status_note", "outcome", "feeling", "people")}
 
 
 # ---------- день с текстом как событие для состояния ----------
@@ -224,6 +345,21 @@ def draft_day_line(draft_day: Mapping[str, Any] | None) -> str:
     )
 
 
+# Тон истории близкого → реакция быстрого ядра. Медленные моды не трогаются: это не про собеседника.
+_PEOPLE_REACTION = {"good": ("warmth", 0.5), "bad": ("concern", 0.6)}
+
+
+def people_day_line(story: Mapping[str, Any] | None) -> str:
+    """Строка для блока жизни: что сегодня у кого-то из близких."""
+    if not isinstance(story, Mapping):
+        return ""
+    who = one_line(story.get("who"), 40)
+    what = one_line(story.get("what"), 200)
+    if not who or not what:
+        return ""
+    return f"Новость от близких — {who}: «{what}» (это её жизнь, не собеседника; может рассказать к слову, если к месту)"
+
+
 def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, round(float(value), 5)))
 
@@ -238,10 +374,11 @@ async def feel_draft_day(engine: Any, scope_id: str, draft_day: Mapping[str, Any
     """
     if not isinstance(draft_day, Mapping):
         return False
+    applied = await _feel_people_story(engine, scope_id, draft_day.get("people"))
     outcome = str(draft_day.get("outcome") or "")
     reaction = _OUTCOME_REACTION.get(outcome)
     if reaction is None:
-        return False
+        return applied
     name, intensity = reaction
     feeling = one_line(draft_day.get("feeling"), 160)
     phrase = _OUTCOME_PHRASES[outcome]
@@ -274,6 +411,26 @@ async def feel_draft_day(engine: Any, scope_id: str, draft_day: Mapping[str, Any
         )
     if rows:
         await engine.store.upsert_modes_atomic(scope_id, rows)
+    return True
+
+
+async def _feel_people_story(engine: Any, scope_id: str, story: Any) -> bool:
+    """Хорошая новость у близкого радует, плохая заставляет волноваться. Только быстрое состояние."""
+    if not isinstance(story, Mapping):
+        return False
+    reaction = _PEOPLE_REACTION.get(str(story.get("tone") or ""))
+    if reaction is None:
+        return False
+    name, intensity = reaction
+    who = one_line(story.get("who"), 40)
+    what = one_line(story.get("what"), 160)
+    await engine.emotions.evolve(
+        scope_id,
+        context={"hours_since_contact": 0.0},
+        reaction=name,
+        intensity=intensity,
+        reflection=f"{who} — {what}",
+    )
     return True
 
 
