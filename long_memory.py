@@ -5,6 +5,10 @@
 разговоры. Память обновляется одним LLM-вызовом, когда накопилось достаточно новых
 сообщений, и выполняется в фоне — на скорость ответа не влияет.
 
+Отдельно хранятся важные даты собеседника (экзамен, день рождения, поездка): модель
+переводит «в пятницу» и «завтра» в конкретные даты по датам сообщений. В свой день и
+накануне они попадают в разговор, а в день события Кристина может написать первой.
+
 Модуль не зависит от Telegram. Данные лежат в SQLite рядом с историей сообщений,
 в открытом виде, как и сама история; /clear в боте стирает и память.
 """
@@ -14,10 +18,11 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import re
 import threading
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 from llm_json import extract_json_object, one_line
@@ -27,6 +32,27 @@ logger = logging.getLogger("kristina_companion.memory")
 MAX_FACTS = 15
 FACT_MAX_CHARS = 140
 SUMMARY_MAX_CHARS = 500
+MAX_EVENTS = 10
+EVENT_MAX_CHARS = 80
+# Даты дальше года вперёд модель скорее выдумала, чем услышала.
+EVENT_HORIZON_DAYS = 366
+
+_WEEKDAYS_RU = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+_WEEKDAYS_SHORT_RU = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+_MONTHS_GEN_RU = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+                  "сентября", "октября", "ноября", "декабря")
+
+# Слова, по которым видно, что в реплике прозвучала дата: тогда память обновляется сразу,
+# не дожидаясь MEMORY_REFRESH_EVERY сообщений, иначе «завтра» успеет пройти.
+_DATE_CUE_RE = re.compile(
+    r"\b(завтра|послезавтра|понедельник|вторник|сред[ауые]|четверг|пятниц|суббот|воскресень|"
+    r"на следующей неделе|через (?:день|два дня|три дня|неделю|месяц)|"
+    r"январ|феврал|март[ае]?|апрел|ма[яе]|июн|июл|август|сентябр|октябр|ноябр|декабр|"
+    r"день рождени|днюх|экзамен|защит|собеседовани|свадьб|перелёт|перелет|вылет|"
+    r"tomorrow|monday|tuesday|wednesday|thursday|friday|saturday|sunday|next week|"
+    r"birthday|exam|interview|wedding|flight)",
+    re.IGNORECASE,
+)
 
 MEMORY_SYSTEM_PROMPT = (
     "Ты ведёшь память Кристины о её собеседнике. По прежней памяти и новым сообщениям обнови её. "
@@ -34,7 +60,12 @@ MEMORY_SYSTEM_PROMPT = (
     f"- facts — до {MAX_FACTS} коротких фактов о собеседнике: как его зовут, где живёт, чем занимается, "
     "близкие, вкусы, планы, важные события, договорённости с Кристиной. Один факт — одна короткая фраза.\n"
     "- summary — 2–4 предложения о том, как развиваются их разговоры: общие темы, шутки, что между ними было.\n"
-    "Сохраняй прежние факты, если новые сообщения их не опровергают; исправляй устаревшие. "
+    f"- events — до {MAX_EVENTS} предстоящих событий собеседника с конкретной датой: экзамен, собеседование, "
+    "день рождения, поездка, важная встреча. Каждое — объект {\"date\": \"ГГГГ-ММ-ДД\", \"what\": "
+    f"\"кратко, до {EVENT_MAX_CHARS} символов\"}}. Относительные даты («завтра», «в пятницу», «через неделю») "
+    "переводи в календарные по дате сообщения, в котором они прозвучали. Записывай только то, что "
+    "собеседник сказал прямо; без даты или с неясной датой — не записывай. Прошедшие события убирай.\n"
+    "Сохраняй прежние факты и события, если новые сообщения их не опровергают; исправляй устаревшие. "
     "Не выдумывай и не записывай догадки. Пиши на языке собеседника."
 )
 
@@ -46,14 +77,78 @@ _MEMORY_HEADER = (
 
 
 @dataclass(frozen=True)
+class MemoryEvent:
+    """Важная дата собеседника: day — ГГГГ-ММ-ДД, what — что происходит."""
+
+    day: str
+    what: str
+
+
+@dataclass(frozen=True)
 class LongMemory:
     facts: tuple[str, ...] = ()
     summary: str = ""
     covered_message_id: int = 0
+    events: tuple[MemoryEvent, ...] = ()
 
     @property
     def is_empty(self) -> bool:
-        return not self.facts and not self.summary
+        return not self.facts and not self.summary and not self.events
+
+
+def has_date_cue(text: str) -> bool:
+    """Прозвучала ли в реплике дата или событие с датой (повод обновить память сразу)."""
+    return bool(_DATE_CUE_RE.search(text or ""))
+
+
+def human_day(day: date) -> str:
+    """«12 декабря (пт)» — дата для промпта."""
+    return f"{day.day} {_MONTHS_GEN_RU[day.month - 1]} ({_WEEKDAYS_SHORT_RU[day.weekday()]})"
+
+
+def _parse_day(value: object) -> date | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value.strip()[:10])
+    except ValueError:
+        return None
+
+
+def upcoming_events(memory: LongMemory, today: date) -> list[tuple[date, str]]:
+    """События с сегодняшнего дня и дальше, по возрастанию даты."""
+    result = []
+    for event in memory.events:
+        day = _parse_day(event.day)
+        if day is not None and day >= today:
+            result.append((day, event.what))
+    return sorted(result)
+
+
+def event_lines(memory: LongMemory, today: date) -> list[str]:
+    """Строки для блока состояния: что у собеседника сегодня и завтра."""
+    lines = []
+    for day, what in upcoming_events(memory, today):
+        if day == today:
+            lines.append(
+                f"Сегодня у собеседника: {what} — она помнит об этом; если он сам не заговорил, "
+                "может спросить или поддержать к месту"
+            )
+        elif day == today + timedelta(days=1):
+            lines.append(f"Завтра у собеседника: {what} — может к слову пожелать удачи или спросить, как настрой")
+    return lines
+
+
+def _events_from_json(raw: object) -> tuple[MemoryEvent, ...]:
+    try:
+        items = json.loads(raw) if isinstance(raw, str) else []
+    except ValueError:
+        return ()
+    events = []
+    for item in items if isinstance(items, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("day"), str) and isinstance(item.get("what"), str):
+            events.append(MemoryEvent(day=item["day"], what=item["what"]))
+    return tuple(events)
 
 
 class LongMemoryStore:
@@ -72,10 +167,15 @@ class LongMemoryStore:
                     facts TEXT NOT NULL DEFAULT '[]',
                     summary TEXT NOT NULL DEFAULT '',
                     covered_message_id INTEGER NOT NULL DEFAULT 0,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    events TEXT NOT NULL DEFAULT '[]'
                 )
                 """
             )
+            # Миграция: таблица из прошлой версии создана без колонки events.
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(user_memory)")}
+            if "events" not in columns:
+                conn.execute("ALTER TABLE user_memory ADD COLUMN events TEXT NOT NULL DEFAULT '[]'")
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=15.0)
@@ -86,7 +186,7 @@ class LongMemoryStore:
     def get(self, tg_user_id: int) -> LongMemory:
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT facts, summary, covered_message_id FROM user_memory WHERE tg_user_id = ?",
+                "SELECT facts, summary, covered_message_id, events FROM user_memory WHERE tg_user_id = ?",
                 (tg_user_id,),
             ).fetchone()
         if not row:
@@ -95,7 +195,12 @@ class LongMemoryStore:
             facts = tuple(str(f) for f in json.loads(row["facts"]) if isinstance(f, str))
         except ValueError:
             facts = ()
-        return LongMemory(facts=facts, summary=str(row["summary"]), covered_message_id=int(row["covered_message_id"]))
+        return LongMemory(
+            facts=facts,
+            summary=str(row["summary"]),
+            covered_message_id=int(row["covered_message_id"]),
+            events=_events_from_json(row["events"]),
+        )
 
     def generation(self, tg_user_id: int) -> int:
         with self._lock:
@@ -108,12 +213,14 @@ class LongMemoryStore:
             if expected_generation is not None and self._generation.get(tg_user_id, 0) != expected_generation:
                 return False
             conn.execute(
-                "INSERT INTO user_memory (tg_user_id, facts, summary, covered_message_id, updated_at) "
-                "VALUES (?, ?, ?, ?, ?) "
+                "INSERT INTO user_memory (tg_user_id, facts, summary, covered_message_id, updated_at, events) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(tg_user_id) DO UPDATE SET facts = excluded.facts, summary = excluded.summary, "
-                "covered_message_id = excluded.covered_message_id, updated_at = excluded.updated_at",
+                "covered_message_id = excluded.covered_message_id, updated_at = excluded.updated_at, "
+                "events = excluded.events",
                 (tg_user_id, json.dumps(list(memory.facts), ensure_ascii=False), memory.summary,
-                 memory.covered_message_id, now),
+                 memory.covered_message_id, now,
+                 json.dumps([{"day": e.day, "what": e.what} for e in memory.events], ensure_ascii=False)),
             )
         return True
 
@@ -123,20 +230,64 @@ class LongMemoryStore:
             conn.execute("DELETE FROM user_memory WHERE tg_user_id = ?", (tg_user_id,))
 
 
+def _message_entry(message: Sequence[Any]) -> dict[str, str]:
+    role, content = str(message[1]), str(message[2])
+    entry = {"who": "собеседник" if role == "user" else "Кристина", "text": content[:600]}
+    created = _parse_day(message[3]) if len(message) > 3 else None
+    if created is not None:
+        entry["date"] = f"{created.isoformat()} ({_WEEKDAYS_RU[created.weekday()]})"
+    return entry
+
+
 def memory_update_messages(
-    memory: LongMemory, new_messages: Sequence[tuple[int, str, str]]
+    memory: LongMemory, new_messages: Sequence[Sequence[Any]], today: date | None = None
 ) -> list[dict[str, str]]:
-    """Запрос на обновление памяти. new_messages — (id, role, content) по возрастанию id."""
-    previous = json.dumps({"facts": list(memory.facts), "summary": memory.summary}, ensure_ascii=False)
-    dialogue = json.dumps(
-        [{"who": "собеседник" if role == "user" else "Кристина", "text": content[:600]} for _, role, content in new_messages],
+    """Запрос на обновление памяти.
+
+    new_messages — (id, role, content) или (id, role, content, created_at ISO) по возрастанию id;
+    дата сообщения нужна, чтобы перевести «завтра» в календарную дату.
+    """
+    previous = json.dumps(
+        {
+            "facts": list(memory.facts),
+            "summary": memory.summary,
+            "events": [{"date": e.day, "what": e.what} for e in memory.events],
+        },
         ensure_ascii=False,
     )
-    user = f"Прежняя память: {previous}\nНовые сообщения по порядку: {dialogue}"
+    dialogue = json.dumps([_message_entry(m) for m in new_messages], ensure_ascii=False)
+    day = today or datetime.now(timezone.utc).date()
+    user = (
+        f"Сегодня: {day.isoformat()} ({_WEEKDAYS_RU[day.weekday()]}).\n"
+        f"Прежняя память: {previous}\nНовые сообщения по порядку: {dialogue}"
+    )
     return [{"role": "system", "content": MEMORY_SYSTEM_PROMPT}, {"role": "user", "content": user}]
 
 
-def parse_memory_update(raw: str, previous: LongMemory, covered_message_id: int) -> LongMemory | None:
+def _parse_events(raw: object, today: date) -> list[MemoryEvent] | None:
+    """События из ответа модели; None, если ключа нет или он не список."""
+    if not isinstance(raw, list):
+        return None
+    events: list[MemoryEvent] = []
+    seen: set[tuple[str, str]] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        day = _parse_day(item.get("date"))
+        what = one_line(item.get("what"), EVENT_MAX_CHARS)
+        if day is None or not what or not (today <= day <= today + timedelta(days=EVENT_HORIZON_DAYS)):
+            continue
+        key = (day.isoformat(), what.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        events.append(MemoryEvent(day=day.isoformat(), what=what))
+    return sorted(events, key=lambda e: e.day)[:MAX_EVENTS]
+
+
+def parse_memory_update(
+    raw: str, previous: LongMemory, covered_message_id: int, today: date | None = None
+) -> LongMemory | None:
     """Разбирает ответ модели; None, если он непригоден (тогда память остаётся прежней)."""
     try:
         data = extract_json_object(raw)
@@ -156,18 +307,30 @@ def parse_memory_update(raw: str, previous: LongMemory, covered_message_id: int)
     if not facts:
         # модель вернула пустой список: прежние факты не теряем
         facts = list(previous.facts)
-    if not facts and not summary:
+    day = today or datetime.now(timezone.utc).date()
+    events = _parse_events(data.get("events"), day)
+    if not events:
+        # ключа нет или список пуст: прежние ещё не прошедшие события не теряем
+        events = [e for e in previous.events if (_parse_day(e.day) or day) >= day]
+    if not facts and not summary and not events:
         return None
-    return LongMemory(facts=tuple(facts), summary=summary, covered_message_id=covered_message_id)
+    return LongMemory(
+        facts=tuple(facts), summary=summary, covered_message_id=covered_message_id, events=tuple(events)
+    )
 
 
-def memory_block(memory: LongMemory) -> str:
+def memory_block(memory: LongMemory, today: date | None = None) -> str:
     """Блок system prompt с памятью о собеседнике; пустая строка, если памяти ещё нет."""
-    if memory.is_empty:
+    day = today or datetime.now(timezone.utc).date()
+    upcoming = upcoming_events(memory, day)
+    if not memory.facts and not memory.summary and not upcoming:
         return ""
     lines = [f"- {fact}" for fact in memory.facts]
     if memory.summary:
         lines.append(f"- Как идут разговоры: {memory.summary}")
+    if upcoming:
+        dates = "; ".join(f"{human_day(d)} — {what}" for d, what in upcoming[:5])
+        lines.append(f"- Важные даты у собеседника: {dates}")
     return "\n\n" + _MEMORY_HEADER + "\n" + "\n".join(lines)
 
 
@@ -175,7 +338,8 @@ async def refresh_memory(
     store: LongMemoryStore,
     llm: Any,
     tg_user_id: int,
-    new_messages: Sequence[tuple[int, str, str]],
+    new_messages: Sequence[Sequence[Any]],
+    today: date | None = None,
 ) -> bool:
     """Вливает новые сообщения в память одним LLM-вызовом. Возвращает True, если память обновлена.
 
@@ -189,7 +353,7 @@ async def refresh_memory(
     previous = store.get(tg_user_id)
     try:
         raw = await llm.complete(
-            memory_update_messages(previous, new_messages),
+            memory_update_messages(previous, new_messages, today),
             temperature=0.2,
             max_tokens=900,
             timeout=40.0,
@@ -198,7 +362,9 @@ async def refresh_memory(
     except Exception:  # noqa: BLE001 — сбой LLM не должен ломать бота
         logger.exception("Memory refresh LLM call failed for user %s", tg_user_id)
         return False
-    updated = parse_memory_update(raw, previous, covered_message_id=max(mid for mid, _, _ in new_messages))
+    updated = parse_memory_update(
+        raw, previous, covered_message_id=max(int(m[0]) for m in new_messages), today=today
+    )
     if updated is None:
         logger.warning("Memory refresh skipped for user %s: unusable LLM answer", tg_user_id)
         return False

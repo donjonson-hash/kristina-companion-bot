@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import io
 import logging
 import os
@@ -13,7 +14,7 @@ import tempfile
 import threading
 import time
 from dataclasses import is_dataclass, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -44,12 +45,13 @@ from brain_context import (
     format_brain_context,
     proactive_intention,
     proactive_intention_note,
+    silence_reason,
     snapshot_for_prompt,
 )
 from companion_appraisal import CompanionAppraiser, Counterpart, appraisal_turn
 from daily_marks import DRAFT_KEY, DailyMarks, sleep_key, utc_day
 from dream_diary import DreamDiaryStore, register_dream_handlers
-from long_memory import LongMemoryStore, memory_block, refresh_memory
+from long_memory import LongMemoryStore, event_lines, has_date_cue, memory_block, refresh_memory, upcoming_events
 from reply_pacing import DeliveryQueue, paced_delay_seconds, type_for
 from voice_intonation import build_spoken_text, voice_tag_for
 from kristina_life import (
@@ -109,6 +111,11 @@ BIOGRAPHY_PATH = os.getenv("KRISTINA_BIOGRAPHY_PATH", str(BASE_DIR / "kristina_b
 LIFE_AUTOUPDATE = os.getenv("KRISTINA_LIFE_AUTOUPDATE", "1") == "1"
 # Через сколько новых сообщений обновлять память о собеседнике (0 — выключить долгую память).
 MEMORY_REFRESH_EVERY = int(os.getenv("MEMORY_REFRESH_EVERY", "20"))
+# Если в реплике прозвучала дата, память обновляется сразу, но не чаще раза в столько минут.
+MEMORY_DATE_REFRESH_MINUTES = int(os.getenv("MEMORY_DATE_REFRESH_MINUTES", "15"))
+# В день важного события собеседника Кристина может написать первой в эти часы по его времени.
+EVENT_REMINDER_FROM_HOUR = int(os.getenv("EVENT_REMINDER_FROM_HOUR", "10"))
+EVENT_REMINDER_TO_HOUR = int(os.getenv("EVENT_REMINDER_TO_HOUR", "21"))
 
 from stars_billing import (
     SCENE_OPENERS,
@@ -129,6 +136,7 @@ DELIVERY = DeliveryQueue()
 BIOGRAPHY = load_biography(BIOGRAPHY_PATH)
 APPRAISAL_LLM: Any = None  # провайдер модели оценки; им же обновляется память о собеседнике
 _MEMORY_BUSY: set[int] = set()
+_MEMORY_DATE_REFRESHED: dict[int, float] = {}
 
 
 class PersistentChatHistory:
@@ -175,14 +183,15 @@ class PersistentChatHistory:
             ).fetchall()
         return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
-    def since(self, tg_user_id: int, after_id: int, limit: int = 80) -> list[tuple[int, str, str]]:
-        """Сообщения собеседника и Кристины с id больше after_id, от старых к новым: (id, role, content)."""
+    def since(self, tg_user_id: int, after_id: int, limit: int = 80) -> list[tuple[int, str, str, str]]:
+        """Сообщения с id больше after_id, от старых к новым: (id, role, content, created_at ISO)."""
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, role, content FROM messages WHERE tg_user_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                "SELECT id, role, content, created_at FROM messages WHERE tg_user_id = ? AND id > ? "
+                "ORDER BY id ASC LIMIT ?",
                 (tg_user_id, after_id, limit),
             ).fetchall()
-        return [(int(r["id"]), str(r["role"]), str(r["content"])) for r in rows]
+        return [(int(r["id"]), str(r["role"]), str(r["content"]), str(r["created_at"])) for r in rows]
 
     def hours_since_last_user_message(self, tg_user_id: int) -> float | None:
         with self._lock, self._connect() as conn:
@@ -262,7 +271,17 @@ def _format_brain_context(
     )
 
 
-async def _persona_prompt(user_id: int) -> str:
+def _user_today(world_ctx: dict[str, Any] | None) -> date:
+    """Сегодняшняя дата у собеседника: по его часовому поясу, если ядро его знает, иначе по UTC."""
+    local_iso = world_ctx.get("counterparty_local_iso") if isinstance(world_ctx, dict) else None
+    if isinstance(local_iso, str) and local_iso:
+        with contextlib.suppress(ValueError):
+            return datetime.fromisoformat(local_iso).date()
+    now = BRAIN_ENGINE.clock.now_utc() if BRAIN_ENGINE is not None else datetime.now(timezone.utc)
+    return now.date()
+
+
+async def _persona_prompt(user_id: int, today: date | None = None) -> str:
     """Персона + биография и текст в работе + память о собеседнике (без блока состояния)."""
     draft_line = ""
     if BRAIN_ENGINE is not None:
@@ -271,7 +290,7 @@ async def _persona_prompt(user_id: int) -> str:
         except Exception:
             logger.exception("Reading Kristina's current draft failed")
     draft_day = MARKS.payload(DRAFT_KEY, utc_day())
-    return SFW_FLIRT_SYSTEM_PROMPT + life_block(BIOGRAPHY, draft_line, draft_day) + memory_block(MEMORY.get(user_id))
+    return SFW_FLIRT_SYSTEM_PROMPT + life_block(BIOGRAPHY, draft_line, draft_day) + memory_block(MEMORY.get(user_id), today)
 
 
 def _todays_sleep_report(scope_id: str) -> dict[str, Any] | None:
@@ -347,13 +366,23 @@ async def _thought_line(scope_id: str) -> str:
         return ""
 
 
-async def _refresh_long_memory(user_id: int) -> None:
-    """Вливает в память сообщения, которые скоро уйдут из окна истории. Запускается в фоне."""
+async def _refresh_long_memory(user_id: int, mentioned_date: bool = False) -> None:
+    """Вливает в память сообщения, которые скоро уйдут из окна истории. Запускается в фоне.
+
+    Обычно — когда накопилось MEMORY_REFRESH_EVERY новых сообщений. Если в реплике прозвучала
+    дата (mentioned_date), — сразу, иначе «завтра» успело бы пройти; такие внеочередные
+    обновления не чаще раза в MEMORY_DATE_REFRESH_MINUTES на собеседника.
+    """
     if MEMORY_REFRESH_EVERY <= 0 or APPRAISAL_LLM is None or user_id in _MEMORY_BUSY:
         return
     pending = HISTORY.since(user_id, MEMORY.get(user_id).covered_message_id)
-    if len(pending) < MEMORY_REFRESH_EVERY:
+    urgent = mentioned_date and (
+        time.monotonic() - _MEMORY_DATE_REFRESHED.get(user_id, -1e9) >= MEMORY_DATE_REFRESH_MINUTES * 60
+    )
+    if not pending or (len(pending) < MEMORY_REFRESH_EVERY and not urgent):
         return
+    if urgent:
+        _MEMORY_DATE_REFRESHED[user_id] = time.monotonic()
     _MEMORY_BUSY.add(user_id)
     try:
         await refresh_memory(MEMORY, APPRAISAL_LLM, user_id, pending)
@@ -483,11 +512,14 @@ async def _send_proactive_now(
     scope_id: str,
     recent: list[dict[str, str]],
     tick: dict[str, Any] | None,
+    reason_note: str = "",
+    extra_lines: tuple[str, ...] = (),
 ) -> bool:
     """Пишет и отправляет проактивное сообщение. Решение и слот — на вызывающем.
 
-    Сигнатура совместима с /proactive_check из main. Возвращает False, если ядро отклонило
-    текст как повтор уже заданного вопроса (тогда сообщение не уходит).
+    Сигнатура совместима с /proactive_check из main. reason_note заменяет причину из решения
+    ядра (например, «у собеседника сегодня экзамен»), extra_lines добавляются в блок состояния.
+    Возвращает False, если ядро отклонило текст как повтор уже заданного вопроса.
     """
     if BRAIN_ENGINE is None:
         return False
@@ -495,7 +527,7 @@ async def _send_proactive_now(
     state_snapshot = await snapshot_for_prompt(BRAIN_ENGINE, scope_id)
     last_user_txt = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
     p_lang = detect_user_lang(None, last_user_txt)
-    why = proactive_intention_note(proactive_intention(tick), p_lang)
+    why = reason_note or proactive_intention_note(proactive_intention(tick), p_lang)
     init_note = (
         f"\n\n[Инициатива: ты сама пишешь собеседнику первой после паузы строго на языке его прошлых реплик. {why} Напиши тёплое, живое сообщение (2–4 предложения), мягко вспомнив деталь из прошлых разговоров.]"
         if p_lang == "ru"
@@ -503,7 +535,9 @@ async def _send_proactive_now(
     )
     trig = {"role": "user", "content": "[Напиши мне первой прямо сейчас.]" if p_lang == "ru" else "[Reach out to me first right now in my language.]"}
     thought = await _thought_line(scope_id)
-    sys_prompt = await _persona_prompt(user_id) + _format_brain_context(state_snapshot, world_ctx, None, (thought,)) + init_note
+    today = _user_today(world_ctx)
+    lines = (thought, *event_lines(MEMORY.get(user_id), today), *extra_lines)
+    sys_prompt = await _persona_prompt(user_id, today) + _format_brain_context(state_snapshot, world_ctx, None, lines) + init_note
     proactive_text = await _call_llm(
         [{"role": "system", "content": sys_prompt}, *recent, trig],
         max_tokens=2500,
@@ -521,6 +555,76 @@ async def _send_proactive_now(
     await app_obj.bot.send_message(chat_id=user_id, text=proactive_text)
     HISTORY.append(user_id, "assistant", proactive_text)
     return True
+
+
+def _event_key(user_id: int, day: date, what: str) -> str:
+    digest = hashlib.sha1(what.strip().lower().encode("utf-8")).hexdigest()[:10]
+    return f"event:{user_id}:{day.isoformat()}:{digest}"
+
+
+async def _send_event_reminder_if_due(application: Application, user_id: int, recent: list[dict[str, str]]) -> bool:
+    """В день важного события собеседника Кристина пишет первой — один раз на событие.
+
+    Пишет, только если: сейчас день у собеседника (EVENT_REMINDER_FROM/TO_HOUR по его времени),
+    ядро не хочет тишины (дистанция, ночь, просьба о паузе), она не ждёт его ответа, он
+    не пишет прямо сейчас, и ядро выдаёт слот (суточный лимит и кулдаун общие с обычным проактивом).
+    """
+    if BRAIN_ENGINE is None:
+        return False
+    scope_id = f"companion:{hash_telegram_user(user_id)}"
+    world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id)
+    today = _user_today(world_ctx)
+    todays = [(d, what) for d, what in upcoming_events(MEMORY.get(user_id), today) if d == today]
+    pending = [(d, what) for d, what in todays if not MARKS.done(_event_key(user_id, d, what), d.isoformat())]
+    if not pending:
+        return False
+
+    now = BRAIN_ENGINE.clock.now_utc()
+    local_iso = world_ctx.get("counterparty_local_iso") if isinstance(world_ctx, dict) else None
+    local_hour = datetime.fromisoformat(local_iso).hour if isinstance(local_iso, str) and local_iso else now.hour
+    if not (EVENT_REMINDER_FROM_HOUR <= local_hour < EVENT_REMINDER_TO_HOUR):
+        return False
+    if await silence_reason(BRAIN_ENGINE, scope_id):
+        return False
+    from kristina_brain.dialogue import dialogue_proactive_block_reason
+
+    if dialogue_proactive_block_reason(await BRAIN_ENGINE.store.get_dialogue_state(scope_id), now):
+        return False  # она уже написала и ждёт ответа — второй раз подряд не пишет
+    silence = HISTORY.hours_since_last_user_message(user_id)
+    if silence is None or silence < PROACTIVE_MIN_SILENCE_HOURS:
+        return False  # они сейчас общаются — о дате она вспомнит в разговоре
+
+    schedule = await BRAIN_ENGINE.store.get_proactive_schedule(scope_id)
+    count = schedule.proactive_count_24h
+    if schedule.last_proactive_at and now - schedule.last_proactive_at >= timedelta(hours=24):
+        count = 0
+    if count >= BRAIN_ENGINE.decision_engine.max_proactive_per_24h:
+        return False
+    claimed = await BRAIN_ENGINE.store.try_claim_proactive_slot(
+        scope_id,
+        claimed_at=now,
+        next_opportunity_at=now + timedelta(seconds=BRAIN_ENGINE.profile.proactive_cooldown_seconds),
+        cutoff_24h=now - timedelta(hours=24),
+        recent_intentions=tuple(list(schedule.recent_intentions[-9:]) + ["event"]),
+    )
+    if not claimed:
+        return False
+
+    day, what = pending[0]
+    last_user_txt = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
+    reason = (
+        f"Ты помнишь: у собеседника сегодня {what}. Напиши ему об этом сама — поддержи или спроси, как прошло, "
+        "смотря по времени суток; без пафоса и без напоминаний, что ты «запомнила»."
+        if detect_user_lang(None, last_user_txt) == "ru"
+        else f"You remember the user has this today: {what}. Write about it yourself — cheer them on or ask how it "
+        "went, depending on the time of day; no fuss and no mention that you 'remembered'."
+    )
+    sent = await _send_proactive_now(application, user_id, scope_id, recent, None, reason_note=reason)
+    # отметка ставится и при отказе ядра (повтор вопроса), чтобы не пытаться снова весь день
+    MARKS.mark(_event_key(user_id, day, what), day.isoformat())
+    if sent:
+        logger.info("Sent event reminder to user %s for %s", user_id, day.isoformat())
+    return sent
 
 
 async def _send_proactive_if_due(application: Application, user_id: int, recent: list[dict[str, str]]) -> bool:
@@ -563,7 +667,8 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
                         await _feel_draft_day_once(scope_id)
                         # Кристина обдумывает тему, которая зацепила её в прошлом разговоре.
                         await think_over_intention(BRAIN_ENGINE, scope_id, _call_llm, BIOGRAPHY, recent)
-                        await _send_proactive_if_due(application, user_id, recent)
+                        if not await _send_event_reminder_if_due(application, user_id, recent):
+                            await _send_proactive_if_due(application, user_id, recent)
                     except Exception:
                         logger.exception("Proactive tick failed for user %s", user_id)
                 if MORNING_DREAMS_TICK is not None:
@@ -691,8 +796,11 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
             logger.exception("BrainEngine ingest/world failed for scope=%s", scope_id)
 
     thought = await _thought_line(scope_id)
-    brain_block = _format_brain_context(ingest_res, world_ctx, counterpart, (thought,))
-    system_prompt = await _persona_prompt(user_id) + brain_block + STARS_SERVICE.pop_turn_directive(user_id)
+    today = _user_today(world_ctx)
+    brain_block = _format_brain_context(
+        ingest_res, world_ctx, counterpart, (thought, *event_lines(MEMORY.get(user_id), today))
+    )
+    system_prompt = await _persona_prompt(user_id, today) + brain_block + STARS_SERVICE.pop_turn_directive(user_id)
     messages = [{"role": "system", "content": system_prompt}, *recent_history, {"role": "user", "content": text}]
     reply = await _call_llm(messages, max_tokens=2500)
 
@@ -922,7 +1030,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await msg.reply_text(tts_q.reason)
 
     _deliver_paced(update, context, msg.chat_id, started, target_delay, send)
-    context.application.create_task(_refresh_long_memory(user.id), update=update)
+    context.application.create_task(_refresh_long_memory(user.id, has_date_cue(msg.text)), update=update)
 
 
 
@@ -1003,7 +1111,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await msg.reply_text(reply + footer)
 
     _deliver_paced(update, context, msg.chat_id, started, target_delay, send)
-    context.application.create_task(_refresh_long_memory(user.id), update=update)
+    context.application.create_task(_refresh_long_memory(user.id, has_date_cue(transcript)), update=update)
 
 
 def main() -> None:
