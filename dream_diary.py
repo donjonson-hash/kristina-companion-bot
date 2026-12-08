@@ -65,7 +65,6 @@ if __name__ == "__main__" and "--install" in sys.argv:
     raise SystemExit(0)
 
 import contextlib
-import json
 import logging
 import os
 import re
@@ -73,12 +72,14 @@ import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Mapping
 
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+from brain_context import mode_deviations, silence_reason
+from dream_seed import dream_material_block, dream_material_lines, is_dream_morning
 from kristina_sfw_billing import EntitlementStore, detect_user_lang, hash_telegram_user, landing_url_for_lang  # KRISTINA_MULTILINGUAL_V1
 
 logger = logging.getLogger("kristina_dreams")
@@ -88,6 +89,12 @@ SCENE_TAG_RE = re.compile(r"^\s*\[SCENE:\s*([a-zA-Z0-9_-]+)\s*\]\s*", re.IGNOREC
 DREAM_MORNING_UTC_START = int(os.getenv("DREAM_MORNING_UTC_START", "6"))  # 09:00 MSK
 DREAM_MORNING_UTC_END = int(os.getenv("DREAM_MORNING_UTC_END", "9"))      # 12:00 MSK
 PRO_DREAM_COOLDOWN_HOURS = int(os.getenv("PRO_DREAM_COOLDOWN_HOURS", "52"))
+# Если ядро знает часовой пояс собеседника, утро считается по его местному времени.
+DREAM_LOCAL_MORNING_START = int(os.getenv("DREAM_LOCAL_MORNING_START", "8"))
+DREAM_LOCAL_MORNING_END = int(os.getenv("DREAM_LOCAL_MORNING_END", "11"))
+
+DREAM_KEPT_PRIVATE_RU = "Сегодня сон оставлю при себе — расскажу в другой раз."
+DREAM_KEPT_PRIVATE_EN = "I'll keep last night's dream to myself today — another time."
 
 
 def _utc_now() -> datetime:
@@ -162,16 +169,6 @@ class DreamDiaryStore:
         return cnt, last_dt
 
 
-def _serialize_sleep_report(report: Any) -> str:
-    if report is None:
-        return ""
-    if isinstance(report, dict):
-        return json.dumps(report, ensure_ascii=False, default=str)[:450]
-    if hasattr(report, "__dict__"):
-        return json.dumps(vars(report), ensure_ascii=False, default=str)[:450]
-    return str(report)[:450]
-
-
 async def compose_dream_message(
     *,
     user_id: int,
@@ -182,14 +179,25 @@ async def compose_dream_message(
     base_system_prompt: str,
     teaser_only: bool = False,
     fallback_lang: str = "ru",
+    sleep_report: Mapping[str, Any] | None = None,
+    draft_line: str = "",
 ) -> tuple[str, str]:
-    """Generate personalized SFW dream text + matched scene tag."""
+    """Generate personalized SFW dream text + matched scene tag.
+
+    sleep_report — отчёт ночной консолидации за сегодня, если она уже выполнялась (тогда
+    повторно она не запускается); draft_line — строка о тексте, над которым работает Кристина.
+    """
     scope_id = f"companion:{hash_telegram_user(user_id)}"
-    sleep_summary = ""
+    dream_material = ""
     if brain_engine is not None:
-        with contextlib.suppress(Exception):
-            report = await brain_engine.run_sleep_consolidation(scope_id=scope_id)
-            sleep_summary = _serialize_sleep_report(report)
+        try:
+            report = sleep_report
+            if report is None:
+                report = await brain_engine.run_sleep_consolidation(scope_id=scope_id)
+            deviations = await mode_deviations(brain_engine, scope_id)
+            dream_material = dream_material_block(dream_material_lines(report, deviations, draft_line))
+        except Exception:
+            logger.exception("Dream material unavailable for user %s", user_id)
 
     tag_instruction = ""
     if available_tags:
@@ -203,6 +211,7 @@ async def compose_dream_message(
         dream_directive = (
             "\n\n[УТРЕННИЙ ТИЗЕР СНА — FREE ТАРИФ]\n"
             f"{tag_instruction}"
+            f"{dream_material}"
             "Ты только что проснулась и пишешь собеседнику первой. Напиши 2–3 очень интригующих, чувственных "
             "предложения (строго SFW) о том, что сегодня ночью он тебе приснился, тонко зацепившись за деталь "
             "из ваших прошлых сообщений, и оборви рассказ на самом волнующем моменте с лёгкой полуулыбкой "
@@ -212,7 +221,7 @@ async def compose_dream_message(
         dream_directive = (
             "\n\n[ДНЕВНИК СНОВ КРИСТИНЫ — УТРЕННЕЕ СООБЩЕНИЕ]\n"
             f"{tag_instruction}"
-            + (f"Ночная консолидация памяти Brain Kristina: {sleep_summary}\n" if sleep_summary else "")
+            + dream_material
             + "Ты только что проснулась под впечатлением от яркого, кинематографичного сна с участием собеседника. "
             "Напиши ему тёплое, чувственное утреннее сообщение (2 абзаца, 5–7 предложений, строго SFW без 18+ откровенностей): "
             "тонко и органично вплети в атмосферу сна 1–2 реальные детали, эмоции или образы из вашей прошлой переписки, "
@@ -276,8 +285,22 @@ def register_dream_handlers(
     call_llm: Callable[[list[dict[str, str]], int], Awaitable[str]],
     base_system_prompt: str,
     landing_url: str,
+    get_sleep_report: Callable[[str], Mapping[str, Any] | None] | None = None,
+    get_draft_line: Callable[[], Awaitable[str]] | None = None,
 ) -> Callable[[], Awaitable[None]]:
-    """Register `/dream` + admin `/adddream` video uploader and return morning tick coroutine."""
+    """Register `/dream` + admin `/adddream` video uploader and return morning tick coroutine.
+
+    get_sleep_report(scope_id) — сегодняшний отчёт ночной консолидации, если бот его уже получил;
+    get_draft_line() — строка о тексте, над которым работает Кристина. Оба необязательны.
+    """
+
+    async def _dream_inputs(scope_id: str) -> tuple[Mapping[str, Any] | None, str]:
+        report = get_sleep_report(scope_id) if get_sleep_report is not None else None
+        draft_line = ""
+        if get_draft_line is not None:
+            with contextlib.suppress(Exception):
+                draft_line = await get_draft_line()
+        return report, draft_line
 
     async def add_dream_clip_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         user = update.effective_user
@@ -331,20 +354,37 @@ def register_dream_handlers(
 
         teaser_only = (not is_pro and sent_count >= 1) or (is_admin and arg == "teaser")
 
+        engine = get_brain_engine()
+        scope_id = f"companion:{hash_telegram_user(user.id)}"
+        if engine is not None and not is_admin:
+            # Собеседник сам просит сон, поэтому тихие часы не мешают; но после резкости,
+            # пока Кристине нужна дистанция, тёплый сон о нём она не рассказывает.
+            wants_space = False
+            try:
+                wants_space = await silence_reason(engine, scope_id) == "wants_space"
+            except Exception:
+                logger.exception("Silence check failed for /dream, user %s", user.id)
+            if wants_space:
+                await msg.reply_text(DREAM_KEPT_PRIVATE_RU if u_lang == "ru" else DREAM_KEPT_PRIVATE_EN)
+                return
+
         with contextlib.suppress(Exception):
             await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
 
         recent = history_store.recent(user.id, limit=12)
         clips = dream_store.list_clips()
+        sleep_report, draft_line = await _dream_inputs(scope_id)
         dream_text, chosen_tag = await compose_dream_message(
             user_id=user.id,
             recent_history=recent,
             available_tags=list(clips.keys()),
-            brain_engine=get_brain_engine(),
+            brain_engine=engine,
             call_llm=call_llm,
             base_system_prompt=base_system_prompt,
             teaser_only=teaser_only,
             fallback_lang=getattr(user, 'language_code', None) or 'ru',
+            sleep_report=sleep_report,
+            draft_line=draft_line,
         )
 
         if teaser_only:
@@ -370,8 +410,7 @@ def register_dream_handlers(
 
     async def run_morning_dreams_tick() -> None:
         now = _utc_now()
-        if not (DREAM_MORNING_UTC_START <= now.hour < DREAM_MORNING_UTC_END):
-            return
+        engine = get_brain_engine()
 
         # Find users active in chat within the last 72h
         cutoff = (now - timedelta(hours=72)).isoformat()
@@ -405,18 +444,49 @@ def register_dream_handlers(
                 else:
                     continue
 
+            # Утро — по местному времени собеседника, если ядро знает его часовой пояс.
+            scope_id = f"companion:{hash_telegram_user(uid)}"
+            world_ctx = None
+            if engine is not None:
+                with contextlib.suppress(Exception):
+                    world_ctx = await engine.get_world_context(scope_id=scope_id)
+            if not is_dream_morning(
+                now,
+                world_ctx,
+                utc_start=DREAM_MORNING_UTC_START,
+                utc_end=DREAM_MORNING_UTC_END,
+                local_start=DREAM_LOCAL_MORNING_START,
+                local_end=DREAM_LOCAL_MORNING_END,
+            ):
+                continue
+
+            # Сон — непрошеное сообщение: если ядро хочет тишины, он сегодня не уходит.
+            # Не удалось проверить — тоже не шлём; следующая попытка будет на следующем проходе.
+            if engine is not None:
+                try:
+                    quiet = await silence_reason(engine, scope_id)
+                except Exception:
+                    logger.exception("Silence check failed for morning dream, user %s", uid)
+                    continue
+                if quiet:
+                    logger.info("Morning dream skipped for user %s: %s", uid, quiet)
+                    continue
+
             try:
                 recent = history_store.recent(uid, limit=12)
                 if not recent:
                     continue
+                sleep_report, draft_line = await _dream_inputs(scope_id)
                 dream_text, chosen_tag = await compose_dream_message(
                     user_id=uid,
                     recent_history=recent,
                     available_tags=list(clips.keys()),
-                    brain_engine=get_brain_engine(),
+                    brain_engine=engine,
                     call_llm=call_llm,
                     base_system_prompt=base_system_prompt,
                     teaser_only=teaser_only,
+                    sleep_report=sleep_report,
+                    draft_line=draft_line,
                 )
                 if teaser_only:
                     is_ru_dream = detect_user_lang(None, dream_text) == "ru"
