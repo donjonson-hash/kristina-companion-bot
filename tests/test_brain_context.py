@@ -220,12 +220,12 @@ def test_block_recalls_her_earlier_thoughts_but_not_the_current_one() -> None:
         ],
     }
     res = {"appraisal": {"reaction": "warmth", "reflection": "Рада, что он написал."}, "fast_state": fast}
-    line = _line(format_brain_context(res, None), "Её прошлые мысли")
+    line = _line(format_brain_context(res, None), "Её недавние мысли")
     assert line == (
-        "- Её прошлые мысли об этих разговорах: 3 ч назад — «Интересно, решится ли он на поездку.»; "
+        "- Её недавние мысли: 3 ч назад — «Интересно, решится ли он на поездку.»; "
         "вчера — «Кажется, он не высыпается.»"
     )
-    assert _line(format_brain_context({"fast_state": {"recent_experiences": []}}, None), "Её прошлые мысли") == ""
+    assert _line(format_brain_context({"fast_state": {"recent_experiences": []}}, None), "Её недавние мысли") == ""
 
 
 def test_block_survives_missing_baseline_and_empty_input() -> None:

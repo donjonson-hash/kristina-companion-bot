@@ -338,7 +338,7 @@ def _form_line(fast: Mapping[str, Any], pacing: Any, distance: bool, need: str =
 
 
 def _recent_thoughts_line(fast: Mapping[str, Any], current_reflection: str) -> str:
-    """Две предыдущие мысли Кристины об этих разговорах — её эмоциональная память эпизодов."""
+    """Две предыдущие мысли Кристины — о разговорах и о своих делах; её эмоциональная память эпизодов."""
     experiences = fast.get("recent_experiences")
     if not isinstance(experiences, list):
         return ""
@@ -360,7 +360,7 @@ def _recent_thoughts_line(fast: Mapping[str, Any], current_reflection: str) -> s
             break
     if not picked:
         return ""
-    return "Её прошлые мысли об этих разговорах: " + "; ".join(picked)
+    return "Её недавние мысли: " + "; ".join(picked)
 
 
 def _state_lines(

@@ -26,9 +26,12 @@ from brain_context import format_brain_context  # noqa: E402
 from kristina_life import (  # noqa: E402
     LIFE_SCOPE,
     SEED_DRAFT,
+    OUTCOME_MODE_DELTAS,
     advance_draft,
     current_draft_line,
+    draft_day_line,
     ensure_seed_draft,
+    feel_draft_day,
     intention_line,
     life_block,
     load_biography,
@@ -106,20 +109,23 @@ def test_draft_advances_once_a_day_and_survives_a_bad_answer() -> None:
             same_text = {"title": SEED_DRAFT["title"], "excerpt": "Паром уходит ровно в семь, даже если ты ещё бежишь.",
                          "status_note": "черновик — переписала начало"}
             llm = _llm(same_text)
-            assert await advance_draft(s.engine, llm, "- Тебе 25.") is True
+            day = await advance_draft(s.engine, llm, "- Тебе 25.")
+            assert day == {"title": SEED_DRAFT["title"], "status_note": "черновик — переписала начало",
+                           "outcome": "progress", "feeling": ""}  # без outcome — обычный рабочий день
             assert "переписала начало" in await current_draft_line(s.engine)
             assert len(await s.engine.get_artifacts(LIFE_SCOPE, limit=5)) == 1  # тот же текст обновлён
             assert SEED_DRAFT["title"] in llm.calls[0][1]["content"]
             assert "- Тебе 25." in llm.calls[0][0]["content"]
 
             s.clock.advance(hours=24)
-            assert await advance_draft(s.engine, _llm("я не JSON"), "") is False
+            assert await advance_draft(s.engine, _llm("я не JSON"), "") is None
             assert "переписала начало" in await current_draft_line(s.engine)  # текст остался прежним
 
             s.clock.advance(hours=24)
             new_text = {"title": "Город, где рано темнеет", "excerpt": "В три часа дня здесь уже зажигают окна.",
-                        "status_note": "только начала"}
-            assert await advance_draft(s.engine, _llm(new_text), "") is True
+                        "status_note": "только начала", "outcome": "progress", "feeling": "Новое всегда пугает."}
+            day = await advance_draft(s.engine, _llm(new_text), "")
+            assert day is not None and day["feeling"] == "Новое всегда пугает."
             assert "Город, где рано темнеет" in await current_draft_line(s.engine)
             assert len(await s.engine.get_artifacts(LIFE_SCOPE, limit=5)) == 2  # прежний текст сохранён
 
@@ -201,3 +207,97 @@ def test_intention_line_ignores_incomplete_records() -> None:
     no_topic = SimpleNamespace(topic="", status="planned", result=None, updated_at=now)
     assert intention_line([empty_result, no_topic], now) == ""
     assert intention_line([], now) == ""
+
+
+# ---------- день с текстом как событие для состояния ----------
+
+
+def test_draft_update_carries_the_days_outcome_and_feeling() -> None:
+    raw = json.dumps({"title": "Паромы", "excerpt": "Отрывок.", "status_note": "отправила редактору",
+                      "outcome": "FINISHED", "feeling": "Дописала!\nНе верю."}, ensure_ascii=False)
+    update = parse_draft_update(raw)
+    assert update is not None and update["outcome"] == "finished" and update["feeling"] == "Дописала! Не верю."
+    odd = parse_draft_update(json.dumps({"title": "Т", "excerpt": "О", "status_note": "С", "outcome": "отлично"}))
+    assert odd is not None and odd["outcome"] == "progress"
+
+
+def test_draft_prompt_asks_for_outcome_and_allows_bad_days() -> None:
+    from kristina_life import draft_update_messages
+
+    user = draft_update_messages("", {"title": "Т", "excerpt": "О", "status_note": "С"})[1]["content"]
+    assert "outcome" in user and "stuck" in user and "finished" in user and "feeling" in user
+    assert "не каждый удачный" in user
+
+
+def test_draft_day_line_for_the_prompt() -> None:
+    line = draft_day_line({"outcome": "stuck", "feeling": "Третий раз переписываю абзац."})
+    assert line.startswith("Сегодня текст сегодня не идёт") is False  # без задвоения «сегодня»
+    assert line.startswith("Сегодня текст не идёт: «Третий раз переписываю абзац.»")
+    assert "к собеседнику не относится" in line
+    assert draft_day_line({"outcome": "finished"}).startswith("Сегодня дописала текст и отправила редактору (")
+    assert draft_day_line(None) == "" and draft_day_line({"outcome": "unknown"}) == ""
+    assert "Сегодня текст движется" in life_block("", "", {"outcome": "progress"})
+
+
+async def _felt(outcome: str) -> tuple[dict[str, float], dict[str, float], dict[str, Any]]:
+    """Состояние до и после события: (быстрые оси до, после, отклонения мод после)."""
+    async with Session() as s:
+        await s.engine.ingest_message(scope_id=SCOPE, event_id="m1", user_input="привет",
+                                      explicit_appraisal=Appraisal(reaction="neutral", intensity=0.3, source_quote="",
+                                                                   interest_action="keep", topic="t", reflection=""))
+        before = dict((await s.engine.emotions.get_emotional_state(SCOPE))["state"])
+        modes_before = {m.name: m.deviation for m in (await s.engine.modes.snapshot(SCOPE)).values()}
+        assert await feel_draft_day(s.engine, SCOPE, {"outcome": outcome, "feeling": "так себе день"}) is True
+        fast = await s.engine.emotions.get_emotional_state(SCOPE)
+        modes_after = {m.name: m.deviation for m in (await s.engine.modes.snapshot(SCOPE)).values()}
+        delta = {k: round(modes_after[k] - modes_before[k], 3) for k in modes_after}
+        return before, dict(fast["state"]), {"modes": delta, "recent": fast["recent_experiences"]}
+
+
+def test_finished_text_makes_her_glad_and_confident() -> None:
+    before, after, extra = asyncio.run(_felt("finished"))
+    assert after["happiness"] > before["happiness"]
+    assert extra["modes"]["agency_exec"] > 0.04 and extra["modes"]["self_critique"] < -0.03
+    assert extra["recent"][-1]["reflection"] == "Про свой текст: так себе день"
+
+
+def test_stuck_text_shows_as_self_doubt_not_as_distance_from_the_user() -> None:
+    before, after, extra = asyncio.run(_felt("stuck"))
+    assert after["anxiety"] > before["anxiety"]
+    assert after["irritation"] <= before["irritation"] + 0.001  # не раздражение на собеседника
+    assert extra["modes"]["self_critique"] > 0.05
+    for relationship_mode in ("withdrawal_147", "abandonment_wound", "social_overload", "invisibility_wound", "empathy_963"):
+        assert abs(extra["modes"][relationship_mode]) < 0.001, relationship_mode
+
+
+def test_stuck_day_changes_hints_but_not_the_form_of_the_reply() -> None:
+    from brain_context import axis_baseline, format_brain_context, snapshot_for_prompt
+
+    async def run() -> str:
+        async with Session() as s:
+            await s.engine.ingest_message(scope_id=SCOPE, event_id="m1", user_input="привет",
+                                          explicit_appraisal=Appraisal(reaction="neutral", intensity=0.3, source_quote="",
+                                                                       interest_action="keep", topic="t", reflection=""))
+            await feel_draft_day(s.engine, SCOPE, {"outcome": "stuck", "feeling": "Не идёт."})
+            snap = await snapshot_for_prompt(s.engine, SCOPE)
+            snap["response_pacing"] = {"verbosity_hint": "balanced"}
+            return format_brain_context(snap, None, baseline=axis_baseline(s.engine))
+
+    block = asyncio.run(run())
+    assert "недовольна собой" in block
+    assert "сдержаннее и короче обычного" not in block and "держит дистанцию" not in block
+
+
+def test_unknown_outcome_changes_nothing() -> None:
+    async def run() -> None:
+        async with Session() as s:
+            assert await feel_draft_day(s.engine, SCOPE, {"outcome": "?"}) is False
+            assert await feel_draft_day(s.engine, SCOPE, None) is False
+
+    asyncio.run(run())
+
+
+def test_mode_deltas_never_touch_relationship_modes() -> None:
+    relationship = {"withdrawal_147", "abandonment_wound", "social_overload", "invisibility_wound", "empathy_963", "crisis_957"}
+    for deltas in OUTCOME_MODE_DELTAS.values():
+        assert not relationship & set(deltas)
