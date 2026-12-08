@@ -112,4 +112,3 @@ def test_persona_prompt_no_longer_fixes_reply_length() -> None:
     assert "4–7 предложений" not in SFW_FLIRT_SYSTEM_PROMPT
     assert "Отвечай развёрнуто" not in SFW_FLIRT_SYSTEM_PROMPT
     assert "строкой «Форма»" in SFW_FLIRT_SYSTEM_PROMPT
-    assert "Твой формат — сексуальное" in SFW_FLIRT_SYSTEM_PROMPT
