@@ -142,3 +142,103 @@ def test_memory_block_for_the_reply_prompt() -> None:
 def test_request_truncates_long_messages() -> None:
     request = memory_update_messages(LongMemory(), [(1, "user", "д" * 5000)])[1]["content"]
     assert len(request) < 1000
+
+
+# ---------- важные даты собеседника ----------
+
+from datetime import date  # noqa: E402
+
+from long_memory import MemoryEvent, event_lines, has_date_cue, human_day, upcoming_events  # noqa: E402
+
+TODAY = date(2026, 12, 8)  # вторник
+
+
+def test_events_are_parsed_validated_and_sorted() -> None:
+    raw = json.dumps({
+        "facts": ["Зовут Антон"],
+        "events": [
+            {"date": "2026-12-11", "what": "защита диплома"},
+            {"date": "2026-12-09", "what": "собеседование\nв банке"},
+            {"date": "2026-12-11", "what": "Защита диплома"},  # повтор с другим регистром
+            {"date": "2026-12-01", "what": "прошедшее"},          # уже прошло
+            {"date": "2028-01-01", "what": "слишком далеко"},     # дальше года
+            {"date": "в пятницу", "what": "без даты"},
+            {"what": "без поля даты"},
+            "строка вместо объекта",
+        ],
+    }, ensure_ascii=False)
+    updated = parse_memory_update(raw, LongMemory(), 20, today=TODAY)
+    assert updated is not None
+    assert updated.events == (
+        MemoryEvent(day="2026-12-09", what="собеседование в банке"),
+        MemoryEvent(day="2026-12-11", what="защита диплома"),
+    )
+
+
+def test_missing_or_empty_events_keep_previous_upcoming_ones() -> None:
+    previous = LongMemory(facts=("Зовут Антон",), events=(
+        MemoryEvent(day="2026-12-05", what="прошло"), MemoryEvent(day="2026-12-11", what="защита"),
+    ))
+    for raw in ({"facts": ["Зовут Антон"]}, {"facts": ["Зовут Антон"], "events": []}):
+        updated = parse_memory_update(json.dumps(raw, ensure_ascii=False), previous, 30, today=TODAY)
+        assert updated is not None and updated.events == (MemoryEvent(day="2026-12-11", what="защита"),)
+
+
+def test_request_gives_today_and_message_dates_for_relative_dates() -> None:
+    messages = [(1, "user", "в пятницу у меня защита", "2026-12-08T10:15:00+00:00"), (2, "assistant", "Удачи!")]
+    previous = LongMemory(events=(MemoryEvent(day="2026-12-20", what="день рождения"),))
+    system, user = (m["content"] for m in memory_update_messages(previous, messages, TODAY))
+    assert "Сегодня: 2026-12-08 (вторник)" in user
+    assert '"date": "2026-12-08 (вторник)"' in user
+    assert "день рождения" in user and "2026-12-20" in user
+    assert "Относительные даты" in system and "events" in system
+
+
+def test_events_survive_storage_and_old_table_is_migrated() -> None:
+    import sqlite3
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / "history.db")
+        # таблица прошлой версии — без колонки events, с уже сохранённой памятью
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TABLE user_memory (tg_user_id INTEGER PRIMARY KEY, facts TEXT NOT NULL DEFAULT '[]', "
+                         "summary TEXT NOT NULL DEFAULT '', covered_message_id INTEGER NOT NULL DEFAULT 0, "
+                         "updated_at TEXT NOT NULL)")
+            conn.execute("INSERT INTO user_memory VALUES (5, '[\"Зовут Антон\"]', 'Сводка.', 12, '2026-12-01')")
+        store = LongMemoryStore(db)
+        assert store.get(5) == LongMemory(facts=("Зовут Антон",), summary="Сводка.", covered_message_id=12)
+        with_events = LongMemory(facts=("Зовут Антон",), summary="Сводка.", covered_message_id=13,
+                                 events=(MemoryEvent(day="2026-12-11", what="защита"),))
+        store.save(5, with_events)
+        assert LongMemoryStore(db).get(5) == with_events  # повторная миграция безопасна
+
+
+def test_today_and_tomorrow_lines_for_the_reply() -> None:
+    memory = LongMemory(events=(
+        MemoryEvent(day="2026-12-08", what="собеседование в банке"),
+        MemoryEvent(day="2026-12-09", what="перелёт в Стамбул"),
+        MemoryEvent(day="2026-12-11", what="защита диплома"),
+    ))
+    lines = event_lines(memory, TODAY)
+    assert lines[0].startswith("Сегодня у собеседника: собеседование в банке — она помнит")
+    assert lines[1].startswith("Завтра у собеседника: перелёт в Стамбул — может к слову пожелать удачи")
+    assert len(lines) == 2  # пятница ещё не близко
+    assert [what for _, what in upcoming_events(memory, date(2026, 12, 10))] == ["защита диплома"]
+
+
+def test_memory_block_lists_upcoming_dates_only() -> None:
+    memory = LongMemory(facts=("Зовут Антон",), events=(
+        MemoryEvent(day="2026-12-01", what="прошло"), MemoryEvent(day="2026-12-11", what="защита диплома"),
+    ))
+    block = memory_block(memory, TODAY)
+    assert "- Важные даты у собеседника: 11 декабря (пт) — защита диплома" in block
+    assert "прошло" not in block
+    assert memory_block(LongMemory(events=(MemoryEvent(day="2026-12-01", what="прошло"),)), TODAY) == ""
+    assert human_day(date(2026, 1, 1)) == "1 января (чт)"
+
+
+def test_date_cues_trigger_an_immediate_memory_update() -> None:
+    for text in ("завтра защита", "в пятницу экзамен", "у меня день рождения 14 декабря", "I have an interview on Monday"):
+        assert has_date_cue(text), text
+    for text in ("привет, как дела?", "сегодня было хорошо", "среди нас кто-то спит", ""):
+        assert not has_date_cue(text), text
