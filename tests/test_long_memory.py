@@ -148,7 +148,7 @@ def test_request_truncates_long_messages() -> None:
 
 from datetime import date  # noqa: E402
 
-from long_memory import MemoryEvent, event_lines, has_date_cue, human_day, upcoming_events  # noqa: E402
+from long_memory import MemoryEvent, event_lines, event_phase, has_date_cue, human_day, parse_event_time, upcoming_events  # noqa: E402
 
 TODAY = date(2026, 12, 8)  # вторник
 
@@ -223,7 +223,7 @@ def test_today_and_tomorrow_lines_for_the_reply() -> None:
     assert lines[0].startswith("Сегодня у собеседника: собеседование в банке — она помнит")
     assert lines[1].startswith("Завтра у собеседника: перелёт в Стамбул — может к слову пожелать удачи")
     assert len(lines) == 2  # пятница ещё не близко
-    assert [what for _, what in upcoming_events(memory, date(2026, 12, 10))] == ["защита диплома"]
+    assert [e.what for _, e in upcoming_events(memory, date(2026, 12, 10))] == ["защита диплома"]
 
 
 def test_memory_block_lists_upcoming_dates_only() -> None:
@@ -242,3 +242,64 @@ def test_date_cues_trigger_an_immediate_memory_update() -> None:
         assert has_date_cue(text), text
     for text in ("привет, как дела?", "сегодня было хорошо", "среди нас кто-то спит", ""):
         assert not has_date_cue(text), text
+
+
+
+# ---------- время события и одно событие на повод ----------
+
+from datetime import datetime  # noqa: E402
+
+TRAIN = MemoryEvent(day="2026-12-08", what="отъезд в Берлин на поезде", time="17:00")
+
+
+def test_event_time_is_parsed_from_the_model_and_kept_in_storage() -> None:
+    assert [parse_event_time(v) for v in ("17-00", "17.00", "9:05", " 17 : 00 ")] == ["17:00", "17:00", "09:05", "17:00"]
+    assert [parse_event_time(v) for v in ("25:00", "17", "вечером", None, "")] == ["", "", "", "", ""]
+    raw = json.dumps({"facts": ["Зовут Кристиан"], "events": [
+        {"date": "2026-12-08", "time": "17-00", "what": "отъезд в Берлин на поезде"},
+        {"date": "2026-12-09", "time": None, "what": "встреча с братом"},
+    ]}, ensure_ascii=False)
+    updated = parse_memory_update(raw, LongMemory(), 40, today=TODAY)
+    assert updated is not None and updated.events == (TRAIN, MemoryEvent(day="2026-12-09", what="встреча с братом"))
+    with tempfile.TemporaryDirectory() as tmp:
+        store = _store(tmp)
+        store.save(9, updated)
+        assert store.get(9).events == updated.events
+
+
+def test_memory_prompt_asks_for_one_event_per_occasion_with_time() -> None:
+    previous = LongMemory(events=(MemoryEvent(day="2026-12-08", what="Кристиан уезжает в Берлин."),
+                                  MemoryEvent(day="2026-12-08", what="Кристиан напомнил о поезде в 17-00.")))
+    system, user = (m["content"] for m in memory_update_messages(previous, [(1, "user", "ок")], TODAY))
+    assert "Одно событие — один повод" in system and "объедини" in system
+    assert "не как пересказ разговора" in system and '"time"' in system
+    assert user.count("2026-12-08") >= 3  # обе прежние записи переданы модели для объединения
+
+
+def test_phase_before_during_after() -> None:
+    day = date(2026, 12, 8)
+    assert event_phase(day, TRAIN, datetime(2026, 12, 8, 12, 0)) == "before"
+    assert event_phase(day, TRAIN, datetime(2026, 12, 8, 16, 30)) == "during"
+    assert event_phase(day, TRAIN, datetime(2026, 12, 8, 17, 50)) == "during"
+    assert event_phase(day, TRAIN, datetime(2026, 12, 8, 19, 0)) == "after"
+    assert event_phase(day, MemoryEvent(day="2026-12-08", what="без времени"), datetime(2026, 12, 8, 19, 0)) == ""
+    assert event_phase(day, TRAIN, None) == ""
+
+
+def test_lines_follow_the_time_of_the_event() -> None:
+    memory = LongMemory(events=(TRAIN,))
+    morning = event_lines(memory, TODAY, datetime(2026, 12, 8, 11, 0))[0]
+    assert morning.startswith("Сегодня у собеседника: отъезд в Берлин на поезде в 17:00 — ещё впереди")
+    assert "занят" in event_lines(memory, TODAY, datetime(2026, 12, 8, 17, 10))[0]
+    evening = event_lines(memory, TODAY, datetime(2026, 12, 8, 20, 0))[0]
+    assert evening.startswith("Сегодня у собеседника было: отъезд в Берлин на поезде в 17:00 — уже позади")
+    tomorrow = event_lines(LongMemory(events=(MemoryEvent(day="2026-12-09", what="защита", time="10:00"),)), TODAY)
+    assert tomorrow[0].startswith("Завтра у собеседника: защита в 10:00")
+    assert "- Важные даты у собеседника: 8 декабря (вт) в 17:00 — отъезд в Берлин на поезде" in memory_block(memory, TODAY)
+
+
+def test_events_of_one_day_are_ordered_by_time() -> None:
+    memory = LongMemory(events=(MemoryEvent(day="2026-12-08", what="ужин", time="20:00"),
+                                MemoryEvent(day="2026-12-08", what="без времени"),
+                                MemoryEvent(day="2026-12-08", what="поезд", time="09:00")))
+    assert [e.what for _, e in upcoming_events(memory, TODAY)] == ["поезд", "ужин", "без времени"]

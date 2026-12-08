@@ -51,7 +51,15 @@ from brain_context import (
 from companion_appraisal import CompanionAppraiser, Counterpart, appraisal_turn
 from daily_marks import DRAFT_KEY, DailyMarks, sleep_key, utc_day
 from dream_diary import DreamDiaryStore, register_dream_handlers
-from long_memory import LongMemoryStore, event_lines, has_date_cue, memory_block, refresh_memory, upcoming_events
+from long_memory import (
+    LongMemoryStore,
+    event_lines,
+    event_phase,
+    has_date_cue,
+    memory_block,
+    refresh_memory,
+    upcoming_events,
+)
 from reply_pacing import DeliveryQueue, paced_delay_seconds, type_for
 from voice_intonation import build_spoken_text, voice_tag_for
 from kristina_life import (
@@ -271,14 +279,18 @@ def _format_brain_context(
     )
 
 
-def _user_today(world_ctx: dict[str, Any] | None) -> date:
-    """Сегодняшняя дата у собеседника: по его часовому поясу, если ядро его знает, иначе по UTC."""
+def _user_now(world_ctx: dict[str, Any] | None) -> datetime:
+    """Текущее время у собеседника: по его часовому поясу, если ядро его знает, иначе по UTC."""
     local_iso = world_ctx.get("counterparty_local_iso") if isinstance(world_ctx, dict) else None
     if isinstance(local_iso, str) and local_iso:
         with contextlib.suppress(ValueError):
-            return datetime.fromisoformat(local_iso).date()
-    now = BRAIN_ENGINE.clock.now_utc() if BRAIN_ENGINE is not None else datetime.now(timezone.utc)
-    return now.date()
+            return datetime.fromisoformat(local_iso)
+    return BRAIN_ENGINE.clock.now_utc() if BRAIN_ENGINE is not None else datetime.now(timezone.utc)
+
+
+def _user_today(world_ctx: dict[str, Any] | None) -> date:
+    """Сегодняшняя дата у собеседника."""
+    return _user_now(world_ctx).date()
 
 
 async def _persona_prompt(user_id: int, today: date | None = None) -> str:
@@ -536,7 +548,7 @@ async def _send_proactive_now(
     trig = {"role": "user", "content": "[Напиши мне первой прямо сейчас.]" if p_lang == "ru" else "[Reach out to me first right now in my language.]"}
     thought = await _thought_line(scope_id)
     today = _user_today(world_ctx)
-    lines = (thought, *event_lines(MEMORY.get(user_id), today), *extra_lines)
+    lines = (thought, *event_lines(MEMORY.get(user_id), today, _user_now(world_ctx)), *extra_lines)
     sys_prompt = await _persona_prompt(user_id, today) + _format_brain_context(state_snapshot, world_ctx, None, lines) + init_note
     proactive_text = await _call_llm(
         [{"role": "system", "content": sys_prompt}, *recent, trig],
@@ -557,6 +569,27 @@ async def _send_proactive_now(
     return True
 
 
+def _event_reason(label: str, phase: str, lang: str) -> str:
+    """Зачем Кристина пишет в день события: до него — пожелать, после — спросить, как прошло."""
+    if lang == "ru":
+        if phase == "before":
+            return (f"Ты помнишь: у собеседника сегодня {label}, это ещё впереди. Напиши ему сама — пожелай "
+                    "удачи или хорошей дороги, по-своему и без пафоса; не говори, что «запомнила».")
+        if phase == "after":
+            return (f"Ты помнишь: у собеседника сегодня было {label}, это уже позади. Напиши ему сама — спроси, "
+                    "как прошло, с живым интересом; не говори, что «запомнила».")
+        return (f"Ты помнишь: у собеседника сегодня {label}. Напиши ему об этом сама — поддержи или спроси, как "
+                "прошло, смотря по времени суток; без пафоса и без напоминаний, что ты «запомнила».")
+    if phase == "before":
+        return (f"You remember the user has this today: {label}, still ahead. Write first — wish them luck or a "
+                "good trip in your own way; don't say you 'remembered'.")
+    if phase == "after":
+        return (f"You remember the user had this today: {label}, already over. Write first and ask how it went; "
+                "don't say you 'remembered'.")
+    return (f"You remember the user has this today: {label}. Write about it yourself — cheer them on or ask how it "
+            "went, depending on the time of day; no fuss and no mention that you 'remembered'.")
+
+
 def _event_key(user_id: int, day: date, what: str) -> str:
     digest = hashlib.sha1(what.strip().lower().encode("utf-8")).hexdigest()[:10]
     return f"event:{user_id}:{day.isoformat()}:{digest}"
@@ -573,16 +606,21 @@ async def _send_event_reminder_if_due(application: Application, user_id: int, re
         return False
     scope_id = f"companion:{hash_telegram_user(user_id)}"
     world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id)
-    today = _user_today(world_ctx)
-    todays = [(d, what) for d, what in upcoming_events(MEMORY.get(user_id), today) if d == today]
-    pending = [(d, what) for d, what in todays if not MARKS.done(_event_key(user_id, d, what), d.isoformat())]
+    local_now = _user_now(world_ctx)
+    today = local_now.date()
+    # Событие, которое идёт прямо сейчас (в пределах часа от его времени), пропускаем:
+    # он занят; напишем до или после.
+    pending = [
+        (d, e, event_phase(d, e, local_now))
+        for d, e in upcoming_events(MEMORY.get(user_id), today)
+        if d == today and not MARKS.done(_event_key(user_id, d, e.what), d.isoformat())
+    ]
+    pending = [item for item in pending if item[2] != "during"]
     if not pending:
         return False
 
     now = BRAIN_ENGINE.clock.now_utc()
-    local_iso = world_ctx.get("counterparty_local_iso") if isinstance(world_ctx, dict) else None
-    local_hour = datetime.fromisoformat(local_iso).hour if isinstance(local_iso, str) and local_iso else now.hour
-    if not (EVENT_REMINDER_FROM_HOUR <= local_hour < EVENT_REMINDER_TO_HOUR):
+    if not (EVENT_REMINDER_FROM_HOUR <= local_now.hour < EVENT_REMINDER_TO_HOUR):
         return False
     if await silence_reason(BRAIN_ENGINE, scope_id):
         return False
@@ -610,18 +648,14 @@ async def _send_event_reminder_if_due(application: Application, user_id: int, re
     if not claimed:
         return False
 
-    day, what = pending[0]
+    day, event, phase = pending[0]
     last_user_txt = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
-    reason = (
-        f"Ты помнишь: у собеседника сегодня {what}. Напиши ему об этом сама — поддержи или спроси, как прошло, "
-        "смотря по времени суток; без пафоса и без напоминаний, что ты «запомнила»."
-        if detect_user_lang(None, last_user_txt) == "ru"
-        else f"You remember the user has this today: {what}. Write about it yourself — cheer them on or ask how it "
-        "went, depending on the time of day; no fuss and no mention that you 'remembered'."
+    sent = await _send_proactive_now(
+        application, user_id, scope_id, recent, None,
+        reason_note=_event_reason(event.label, phase, detect_user_lang(None, last_user_txt)),
     )
-    sent = await _send_proactive_now(application, user_id, scope_id, recent, None, reason_note=reason)
     # отметка ставится и при отказе ядра (повтор вопроса), чтобы не пытаться снова весь день
-    MARKS.mark(_event_key(user_id, day, what), day.isoformat())
+    MARKS.mark(_event_key(user_id, day, event.what), day.isoformat())
     if sent:
         logger.info("Sent event reminder to user %s for %s", user_id, day.isoformat())
     return sent
@@ -798,7 +832,7 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
     thought = await _thought_line(scope_id)
     today = _user_today(world_ctx)
     brain_block = _format_brain_context(
-        ingest_res, world_ctx, counterpart, (thought, *event_lines(MEMORY.get(user_id), today))
+        ingest_res, world_ctx, counterpart, (thought, *event_lines(MEMORY.get(user_id), today, _user_now(world_ctx)))
     )
     system_prompt = await _persona_prompt(user_id, today) + brain_block + STARS_SERVICE.pop_turn_directive(user_id)
     messages = [{"role": "system", "content": system_prompt}, *recent_history, {"role": "user", "content": text}]

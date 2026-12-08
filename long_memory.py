@@ -36,6 +36,9 @@ MAX_EVENTS = 10
 EVENT_MAX_CHARS = 80
 # Даты дальше года вперёд модель скорее выдумала, чем услышала.
 EVENT_HORIZON_DAYS = 366
+# Сколько вокруг времени события он, скорее всего, занят: писать в это время не стоит.
+EVENT_BUSY_MINUTES = 60
+_TIME_RE = re.compile(r"^\s*(\d{1,2})\s*[:.\-]\s*(\d{2})\s*$")
 
 _WEEKDAYS_RU = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
 _WEEKDAYS_SHORT_RU = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
@@ -61,9 +64,14 @@ MEMORY_SYSTEM_PROMPT = (
     "близкие, вкусы, планы, важные события, договорённости с Кристиной. Один факт — одна короткая фраза.\n"
     "- summary — 2–4 предложения о том, как развиваются их разговоры: общие темы, шутки, что между ними было.\n"
     f"- events — до {MAX_EVENTS} предстоящих событий собеседника с конкретной датой: экзамен, собеседование, "
-    "день рождения, поездка, важная встреча. Каждое — объект {\"date\": \"ГГГГ-ММ-ДД\", \"what\": "
+    "день рождения, поездка, важная встреча. Каждое — объект {\"date\": \"ГГГГ-ММ-ДД\", \"time\": "
+    "\"ЧЧ:ММ или null\", \"what\": "
     f"\"кратко, до {EVENT_MAX_CHARS} символов\"}}. Относительные даты («завтра», «в пятницу», «через неделю») "
-    "переводи в календарные по дате сообщения, в котором они прозвучали. Записывай только то, что "
+    "переводи в календарные по дате сообщения, в котором они прозвучали. time — только если собеседник "
+    "назвал время («поезд в 17-00» → 17:00), иначе null. Одно событие — один повод: время, транспорт, "
+    "место и прочие детали входят в то же событие, а не в отдельные записи; если в прежней памяти "
+    "один повод записан несколько раз — объедини. what формулируй как само событие («отъезд в Берлин "
+    "на поезде»), а не как пересказ разговора («он напомнил о поезде»). Записывай только то, что "
     "собеседник сказал прямо; без даты или с неясной датой — не записывай. Прошедшие события убирай.\n"
     "Сохраняй прежние факты и события, если новые сообщения их не опровергают; исправляй устаревшие. "
     "Не выдумывай и не записывай догадки. Пиши на языке собеседника."
@@ -78,10 +86,16 @@ _MEMORY_HEADER = (
 
 @dataclass(frozen=True)
 class MemoryEvent:
-    """Важная дата собеседника: day — ГГГГ-ММ-ДД, what — что происходит."""
+    """Важная дата собеседника: day — ГГГГ-ММ-ДД, what — что происходит, time — ЧЧ:ММ или ''."""
 
     day: str
     what: str
+    time: str = ""
+
+    @property
+    def label(self) -> str:
+        """«отъезд в Берлин в 17:00» — событие с временем, если оно известно."""
+        return f"{self.what} в {self.time}" if self.time else self.what
 
 
 @dataclass(frozen=True)
@@ -115,27 +129,74 @@ def _parse_day(value: object) -> date | None:
         return None
 
 
-def upcoming_events(memory: LongMemory, today: date) -> list[tuple[date, str]]:
-    """События с сегодняшнего дня и дальше, по возрастанию даты."""
+def parse_event_time(value: object) -> str:
+    """«17-00», «17.00», «9:05» → «17:00» / «09:05»; '' для пустого или неверного значения."""
+    if not isinstance(value, str):
+        return ""
+    match = _TIME_RE.match(value)
+    if not match:
+        return ""
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if hour > 23 or minute > 59:
+        return ""
+    return f"{hour:02d}:{minute:02d}"
+
+
+def upcoming_events(memory: LongMemory, today: date) -> list[tuple[date, MemoryEvent]]:
+    """События с сегодняшнего дня и дальше, по возрастанию даты и времени."""
     result = []
     for event in memory.events:
         day = _parse_day(event.day)
         if day is not None and day >= today:
-            result.append((day, event.what))
-    return sorted(result)
+            result.append((day, event))
+    return sorted(result, key=lambda item: (item[0], item[1].time or "99:99"))
 
 
-def event_lines(memory: LongMemory, today: date) -> list[str]:
-    """Строки для блока состояния: что у собеседника сегодня и завтра."""
+def event_phase(day: date, event: MemoryEvent, now_local: datetime | None) -> str:
+    """Где сейчас собеседник относительно события: before | during | after | '' (время неизвестно).
+
+    now_local — его местное время (наивное или с поясом — пояс отбрасывается).
+    during — в пределах EVENT_BUSY_MINUTES от времени события.
+    """
+    if not event.time or now_local is None:
+        return ""
+    if day != now_local.date():
+        return "before" if day > now_local.date() else "after"
+    hour, minute = (int(x) for x in event.time.split(":"))
+    starts = datetime.combine(day, datetime.min.time()).replace(hour=hour, minute=minute)
+    delta = (now_local.replace(tzinfo=None) - starts).total_seconds() / 60.0
+    if abs(delta) <= EVENT_BUSY_MINUTES:
+        return "during"
+    return "before" if delta < 0 else "after"
+
+
+def event_lines(memory: LongMemory, today: date, now_local: datetime | None = None) -> list[str]:
+    """Строки для блока состояния: что у собеседника сегодня и завтра, с учётом времени события."""
     lines = []
-    for day, what in upcoming_events(memory, today):
+    for day, event in upcoming_events(memory, today):
         if day == today:
-            lines.append(
-                f"Сегодня у собеседника: {what} — она помнит об этом; если он сам не заговорил, "
-                "может спросить или поддержать к месту"
-            )
+            phase = event_phase(day, event, now_local)
+            if phase == "before":
+                lines.append(
+                    f"Сегодня у собеседника: {event.label} — ещё впереди; может к месту пожелать удачи "
+                    "или хорошей дороги"
+                )
+            elif phase == "during":
+                lines.append(f"Сегодня у собеседника: {event.label} — это как раз сейчас, он, скорее всего, занят")
+            elif phase == "after":
+                lines.append(
+                    f"Сегодня у собеседника было: {event.label} — уже позади; если он сам не рассказал, "
+                    "может спросить, как прошло"
+                )
+            else:
+                lines.append(
+                    f"Сегодня у собеседника: {event.label} — она помнит об этом; если он сам не заговорил, "
+                    "может спросить или поддержать к месту"
+                )
         elif day == today + timedelta(days=1):
-            lines.append(f"Завтра у собеседника: {what} — может к слову пожелать удачи или спросить, как настрой")
+            lines.append(
+                f"Завтра у собеседника: {event.label} — может к слову пожелать удачи или спросить, как настрой"
+            )
     return lines
 
 
@@ -147,7 +208,7 @@ def _events_from_json(raw: object) -> tuple[MemoryEvent, ...]:
     events = []
     for item in items if isinstance(items, list) else []:
         if isinstance(item, dict) and isinstance(item.get("day"), str) and isinstance(item.get("what"), str):
-            events.append(MemoryEvent(day=item["day"], what=item["what"]))
+            events.append(MemoryEvent(day=item["day"], what=item["what"], time=parse_event_time(item.get("time"))))
     return tuple(events)
 
 
@@ -220,7 +281,8 @@ class LongMemoryStore:
                 "events = excluded.events",
                 (tg_user_id, json.dumps(list(memory.facts), ensure_ascii=False), memory.summary,
                  memory.covered_message_id, now,
-                 json.dumps([{"day": e.day, "what": e.what} for e in memory.events], ensure_ascii=False)),
+                 json.dumps([{"day": e.day, "what": e.what, "time": e.time} for e in memory.events],
+                            ensure_ascii=False)),
             )
         return True
 
@@ -251,7 +313,7 @@ def memory_update_messages(
         {
             "facts": list(memory.facts),
             "summary": memory.summary,
-            "events": [{"date": e.day, "what": e.what} for e in memory.events],
+            "events": [{"date": e.day, "time": e.time or None, "what": e.what} for e in memory.events],
         },
         ensure_ascii=False,
     )
@@ -281,8 +343,8 @@ def _parse_events(raw: object, today: date) -> list[MemoryEvent] | None:
         if key in seen:
             continue
         seen.add(key)
-        events.append(MemoryEvent(day=day.isoformat(), what=what))
-    return sorted(events, key=lambda e: e.day)[:MAX_EVENTS]
+        events.append(MemoryEvent(day=day.isoformat(), what=what, time=parse_event_time(item.get("time"))))
+    return sorted(events, key=lambda e: (e.day, e.time or "99:99"))[:MAX_EVENTS]
 
 
 def parse_memory_update(
@@ -329,7 +391,9 @@ def memory_block(memory: LongMemory, today: date | None = None) -> str:
     if memory.summary:
         lines.append(f"- Как идут разговоры: {memory.summary}")
     if upcoming:
-        dates = "; ".join(f"{human_day(d)} — {what}" for d, what in upcoming[:5])
+        dates = "; ".join(
+            f"{human_day(d)}{f' в {e.time}' if e.time else ''} — {e.what}" for d, e in upcoming[:5]
+        )
         lines.append(f"- Важные даты у собеседника: {dates}")
     return "\n\n" + _MEMORY_HEADER + "\n" + "\n".join(lines)
 
