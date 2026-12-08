@@ -56,6 +56,7 @@ from kristina_life import (
     advance_draft,
     current_draft_line,
     ensure_seed_draft,
+    feel_draft_day,
     intention_line,
     life_block,
     load_biography,
@@ -269,7 +270,8 @@ async def _persona_prompt(user_id: int) -> str:
             draft_line = await current_draft_line(BRAIN_ENGINE)
         except Exception:
             logger.exception("Reading Kristina's current draft failed")
-    return SFW_FLIRT_SYSTEM_PROMPT + life_block(BIOGRAPHY, draft_line) + memory_block(MEMORY.get(user_id))
+    draft_day = MARKS.payload(DRAFT_KEY, utc_day())
+    return SFW_FLIRT_SYSTEM_PROMPT + life_block(BIOGRAPHY, draft_line, draft_day) + memory_block(MEMORY.get(user_id))
 
 
 def _todays_sleep_report(scope_id: str) -> dict[str, Any] | None:
@@ -302,12 +304,31 @@ async def _advance_draft_once_today() -> None:
     if MARKS.done(DRAFT_KEY, today):
         return
     try:
-        advanced = await advance_draft(BRAIN_ENGINE, _call_llm, BIOGRAPHY)
+        day = await advance_draft(BRAIN_ENGINE, _call_llm, BIOGRAPHY)
     except Exception:
         logger.exception("Advancing Kristina's draft failed")
         return
-    if advanced:
-        MARKS.mark(DRAFT_KEY, today)
+    if day:
+        # Исход дня сохраняется вместе с отметкой: из него собеседники «узнают», как у неё день.
+        MARKS.mark(DRAFT_KEY, today, day)
+        logger.info("Kristina's draft day: %s (%s)", day.get("outcome"), day.get("status_note"))
+
+
+async def _feel_draft_day_once(scope_id: str) -> None:
+    """Её день с текстом отражается в состоянии разговора с собеседником — один раз за сутки."""
+    if BRAIN_ENGINE is None:
+        return
+    today = utc_day()
+    draft_day = MARKS.payload(DRAFT_KEY, today)
+    felt_key = f"draft_felt:{scope_id}"
+    if not draft_day or MARKS.done(felt_key, today):
+        return
+    try:
+        await feel_draft_day(BRAIN_ENGINE, scope_id, draft_day)
+    except Exception:
+        logger.exception("Applying Kristina's draft day failed for scope=%s", scope_id)
+        return
+    MARKS.mark(felt_key, today)
 
 
 async def _draft_line_for_dreams() -> str:
@@ -539,6 +560,7 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
                     scope_id = f"companion:{hash_telegram_user(user_id)}"
                     try:
                         await _consolidate_once_today(scope_id)
+                        await _feel_draft_day_once(scope_id)
                         # Кристина обдумывает тему, которая зацепила её в прошлом разговоре.
                         await think_over_intention(BRAIN_ENGINE, scope_id, _call_llm, BIOGRAPHY, recent)
                         await _send_proactive_if_due(application, user_id, recent)
@@ -654,6 +676,7 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
     counterpart: Counterpart | None = None
     if BRAIN_ENGINE is not None:
         try:
+            await _feel_draft_day_once(scope_id)
             state_lines = await _state_lines_for_appraisal(scope_id)
             with appraisal_turn(state_lines) as turn:
                 ingest_res = await BRAIN_ENGINE.ingest_message(
