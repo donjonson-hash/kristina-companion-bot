@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import io
-import json
 import logging
 import os
 import re
@@ -38,7 +37,29 @@ from kristina_brain import (
     HTTPXChatCompletionsProvider,
     PersonaProfile,
 )
+from brain_context import (
+    axis_baseline,
+    claim_proactive_slot,
+    describe_state,
+    format_brain_context,
+    proactive_intention,
+    proactive_intention_note,
+    snapshot_for_prompt,
+)
+from companion_appraisal import CompanionAppraiser, Counterpart, appraisal_turn
 from dream_diary import DreamDiaryStore, register_dream_handlers
+from long_memory import LongMemoryStore, memory_block, refresh_memory
+from reply_pacing import DeliveryQueue, paced_delay_seconds, type_for
+from voice_intonation import build_spoken_text, voice_tag_for
+from kristina_life import (
+    advance_draft,
+    current_draft_line,
+    ensure_seed_draft,
+    intention_line,
+    life_block,
+    load_biography,
+    think_over_intention,
+)
 from kristina_sfw_billing import (
     AGE_GATE_TEXT,  # KRISTINA_MULTILINGUAL_V1
     AGE_GATE_TEXT_EN,
@@ -76,6 +97,16 @@ ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL")
 ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_v3")
 ELEVENLABS_BASE_URL = os.getenv("ELEVENLABS_BASE_URL", "https://api.elevenlabs.io").rstrip("/")
 PROACTIVE_INTERVAL_SECONDS = int(os.getenv("PROACTIVE_INTERVAL_SECONDS", "1800"))
+# Сколько часов собеседник должен молчать, прежде чем Кристина может написать первой.
+PROACTIVE_MIN_SILENCE_HOURS = float(os.getenv("PROACTIVE_MIN_SILENCE_HOURS", "3"))
+# Доля паузы перед ответом, которую считает ядро (ResponsePacingEngine): 1.0 — как в ядре, 0 — без паузы.
+REPLY_PACING_SCALE = float(os.getenv("REPLY_PACING_SCALE", "0.3"))
+# Биография Кристины: текстовый файл, который можно править без изменения кода.
+BIOGRAPHY_PATH = os.getenv("KRISTINA_BIOGRAPHY_PATH", str(BASE_DIR / "kristina_biography.md"))
+# Раз в сутки продвигать её текст «в работе» одним LLM-вызовом (1 — да, 0 — оставить как есть).
+LIFE_AUTOUPDATE = os.getenv("KRISTINA_LIFE_AUTOUPDATE", "1") == "1"
+# Через сколько новых сообщений обновлять память о собеседнике (0 — выключить долгую память).
+MEMORY_REFRESH_EVERY = int(os.getenv("MEMORY_REFRESH_EVERY", "20"))
 
 from stars_billing import (
     SCENE_OPENERS,
@@ -92,6 +123,12 @@ DREAM_STORE = DreamDiaryStore(DREAM_DIARY_DB)
 MORNING_DREAMS_TICK = None
 BRAIN_ENGINE: BrainEngine | None = None
 PROACTIVE_TASK: asyncio.Task[None] | None = None
+DELIVERY = DeliveryQueue()
+BIOGRAPHY = load_biography(BIOGRAPHY_PATH)
+APPRAISAL_LLM: Any = None  # провайдер модели оценки; им же обновляется память о собеседнике
+_MEMORY_BUSY: set[int] = set()
+# Отчёты ночной консолидации за текущие сутки: scope_id -> (день UTC, отчёт). Из них берётся материал сна.
+_SLEEP_REPORTS: dict[str, tuple[str, dict[str, Any]]] = {}
 
 
 class PersistentChatHistory:
@@ -138,6 +175,26 @@ class PersistentChatHistory:
             ).fetchall()
         return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
 
+    def since(self, tg_user_id: int, after_id: int, limit: int = 80) -> list[tuple[int, str, str]]:
+        """Сообщения собеседника и Кристины с id больше after_id, от старых к новым: (id, role, content)."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, role, content FROM messages WHERE tg_user_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                (tg_user_id, after_id, limit),
+            ).fetchall()
+        return [(int(r["id"]), str(r["role"]), str(r["content"])) for r in rows]
+
+    def hours_since_last_user_message(self, tg_user_id: int) -> float | None:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT MAX(created_at) AS last_ts FROM messages WHERE tg_user_id = ? AND role = 'user'",
+                (tg_user_id,),
+            ).fetchone()
+        if not row or not row["last_ts"]:
+            return None
+        last_dt = datetime.fromisoformat(row["last_ts"])
+        return max(0.0, (datetime.now(timezone.utc) - last_dt).total_seconds() / 3600.0)
+
     def clear(self, tg_user_id: int) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM messages WHERE tg_user_id = ?", (tg_user_id,))
@@ -157,6 +214,7 @@ class PersistentChatHistory:
 
 
 HISTORY = PersistentChatHistory(CHAT_HISTORY_DB)
+MEMORY = LongMemoryStore(CHAT_HISTORY_DB)
 
 
 def _derive_base_url(completions_url: str) -> str:
@@ -185,78 +243,86 @@ def _build_companion_profile() -> PersonaProfile:
     )
 
 
-def _format_brain_context(ingest_res: dict[str, Any] | None, world_ctx: dict[str, Any] | None) -> str:
-    parts: list[str] = []
-    if isinstance(ingest_res, dict):
-        appraisal = ingest_res.get("appraisal")
-        if isinstance(appraisal, dict):
-            reaction = appraisal.get("reaction")
-            topic = appraisal.get("topic")
-            reflection = appraisal.get("reflection")
-            if reaction or topic:
-                parts.append(f"Отклик на реплику: {reaction or 'warmth'} (тема: {topic or 'диалог'})")
-            if reflection:
-                parts.append(f"Внутренняя мысль Кристины: {reflection}")
-
-        eff = ingest_res.get("effective_decision")
-        if isinstance(eff, dict) and eff.get("intention"):
-            parts.append(f"Импульс написать первой: {eff.get('intention')}")
-        fast = ingest_res.get("fast_state") or ingest_res.get("fast_state_for_llm")
-        if isinstance(fast, dict):
-            mood_desc = fast.get("mood_description")
-            dom_emo = fast.get("dominant_emotion")
-            dom_val = fast.get("dominant_value")
-            if mood_desc:
-                parts.append(f"Текущее настроение: {mood_desc}")
-            elif dom_emo:
-                parts.append(f"Доминирующая эмоция: {dom_emo} ({dom_val})")
-            state_axes = fast.get("state")
-            if isinstance(state_axes, dict) and state_axes:
-                top_axes = sorted(
-                    ((k, v) for k, v in state_axes.items() if isinstance(v, (int, float))),
-                    key=lambda x: x[1],
-                    reverse=True,
-                )[:3]
-                if top_axes:
-                    parts.append("Ведущие эмоциональные оси: " + ", ".join(f"{k}={v:.2f}" for k, v in top_axes))
-
-        dom_modes = ingest_res.get("dominant_modes")
-        if isinstance(dom_modes, list) and dom_modes:
-            mode_labels = []
-            for m in dom_modes[:3]:
-                if isinstance(m, dict):
-                    mode_labels.append(str(m.get("name") or m.get("mode") or m.get("mode_id") or m))
-                else:
-                    mode_labels.append(str(m))
-            if mode_labels:
-                parts.append("Активные глубокие режимы: " + ", ".join(mode_labels))
-
-        dlg = ingest_res.get("dialogue_state")
-        if isinstance(dlg, dict):
-            compact_dlg = {k: v for k, v in dlg.items() if k in ("phase", "intimacy", "engagement", "summary", "last_topic") and v}
-            if compact_dlg:
-                parts.append("Динамика диалога: " + json.dumps(compact_dlg, ensure_ascii=False))
-
-    if isinstance(world_ctx, dict):
-        prompt_line = (world_ctx.get("prompt_line") or "").strip()
-        if prompt_line:
-            parts.append(f"Контекст мира и окружения: {prompt_line}")
-        elif world_ctx.get("counterparty_location") or world_ctx.get("environment_cues"):
-            parts.append(
-                f"Окружение собеседника: локация={world_ctx.get('counterparty_location')}, "
-                f"детали={world_ctx.get('environment_cues')}"
-            )
-
-    if not parts:
-        return ""
-    return (
-        "\n\n[ЖИВОЕ ВНУТРЕННЕЕ СОСТОЯНИЕ BRAIN KRISTINA — обязательно отражай его в интонации, "
-        "глубине и реакции, но никогда не называй числа, оси или технические термины вслух]\n"
-        + "\n".join(f"- {p}" for p in parts)
+def _format_brain_context(
+    ingest_res: dict[str, Any] | None,
+    world_ctx: dict[str, Any] | None,
+    counterpart: Counterpart | None = None,
+    extra_lines: tuple[str, ...] = (),
+) -> str:
+    """Блок состояния для system prompt; логика и тесты — в brain_context.py."""
+    return format_brain_context(
+        ingest_res,
+        world_ctx,
+        baseline=axis_baseline(BRAIN_ENGINE),
+        counterpart_affect=counterpart.affect if counterpart else "",
+        counterpart_need=counterpart.need if counterpart else "",
+        extra_lines=extra_lines,
     )
 
 
-async def synthesize_voice_bytes(text: str, dominant_emotion: str = "") -> bytes | None:
+async def _persona_prompt(user_id: int) -> str:
+    """Персона + биография и текст в работе + память о собеседнике (без блока состояния)."""
+    draft_line = ""
+    if BRAIN_ENGINE is not None:
+        try:
+            draft_line = await current_draft_line(BRAIN_ENGINE)
+        except Exception:
+            logger.exception("Reading Kristina's current draft failed")
+    return SFW_FLIRT_SYSTEM_PROMPT + life_block(BIOGRAPHY, draft_line) + memory_block(MEMORY.get(user_id))
+
+
+def _todays_sleep_report(scope_id: str) -> dict[str, Any] | None:
+    """Отчёт ночной консолидации, если фоновый цикл уже выполнил её сегодня для этого собеседника."""
+    cached = _SLEEP_REPORTS.get(scope_id)
+    if cached and cached[0] == datetime.now(timezone.utc).strftime("%Y-%m-%d"):
+        return cached[1]
+    return None
+
+
+async def _draft_line_for_dreams() -> str:
+    return await current_draft_line(BRAIN_ENGINE) if BRAIN_ENGINE is not None else ""
+
+
+async def _thought_line(scope_id: str) -> str:
+    """Свежая мысль Кристины о теме собеседника либо тема, к которой она хочет вернуться."""
+    if BRAIN_ENGINE is None:
+        return ""
+    try:
+        intentions = await BRAIN_ENGINE.intentions.list_for_scope(scope_id, limit=3)
+        return intention_line(intentions, BRAIN_ENGINE.clock.now_utc())
+    except Exception:
+        logger.exception("Reading intentions failed for scope=%s", scope_id)
+        return ""
+
+
+async def _refresh_long_memory(user_id: int) -> None:
+    """Вливает в память сообщения, которые скоро уйдут из окна истории. Запускается в фоне."""
+    if MEMORY_REFRESH_EVERY <= 0 or APPRAISAL_LLM is None or user_id in _MEMORY_BUSY:
+        return
+    pending = HISTORY.since(user_id, MEMORY.get(user_id).covered_message_id)
+    if len(pending) < MEMORY_REFRESH_EVERY:
+        return
+    _MEMORY_BUSY.add(user_id)
+    try:
+        await refresh_memory(MEMORY, APPRAISAL_LLM, user_id, pending)
+    finally:
+        _MEMORY_BUSY.discard(user_id)
+
+
+async def _state_lines_for_appraisal(scope_id: str) -> list[str]:
+    """Состояние Кристины перед репликой — словами, для аппрайзера. Сбой не мешает ответу."""
+    if BRAIN_ENGINE is None:
+        return []
+    try:
+        snapshot = await snapshot_for_prompt(BRAIN_ENGINE, scope_id)
+        return describe_state(snapshot, axis_baseline(BRAIN_ENGINE))
+    except Exception:
+        logger.exception("State snapshot for appraisal failed for scope=%s", scope_id)
+        return []
+
+
+async def synthesize_voice_bytes(text: str, voice_tag: str = "") -> bytes | None:
+    """Озвучивает ответ. voice_tag — тег интонации из voice_intonation (для моделей с Audio Tags)."""
     clean_text = text.replace("*", "").replace("_", "").replace(" — ", "... ").strip()[:900]
     if not clean_text:
         return None
@@ -266,8 +332,7 @@ async def synthesize_voice_bytes(text: str, dominant_emotion: str = "") -> bytes
             url = f"{ELEVENLABS_BASE_URL}/v1/text-to-speech/{ELEVENLABS_VOICE_ID}?output_format=mp3_44100_128"
             # eleven_v3 uses discrete stability (0.0 Creative, 0.5 Natural, 1.0 Robust) + emotion tags
             is_v3 = "v3" in ELEVENLABS_MODEL_ID.lower()
-            emo_tag = "[softly] " if dominant_emotion in ("warmth", "loneliness", "happiness") else "[warmly] "
-            spoken_text = (emo_tag + clean_text) if is_v3 else clean_text
+            spoken_text = build_spoken_text(clean_text, voice_tag, ELEVENLABS_MODEL_ID)
             voice_settings = (
                 {"stability": 0.0}
                 if is_v3
@@ -360,48 +425,72 @@ async def _call_llm(messages: list[dict[str, str]], max_tokens: int = 2500) -> s
         return content
 
 
-# KRISTINA_PROACTIVE_FIX_V3
-def _tick_wants_send(tick: dict[str, Any] | None) -> bool:
-    if not isinstance(tick, dict):
+async def _send_proactive_now(
+    app_obj: Application,
+    user_id: int,
+    scope_id: str,
+    recent: list[dict[str, str]],
+    tick: dict[str, Any] | None,
+) -> bool:
+    """Пишет и отправляет проактивное сообщение. Решение и слот — на вызывающем.
+
+    Сигнатура совместима с /proactive_check из main. Возвращает False, если ядро отклонило
+    текст как повтор уже заданного вопроса (тогда сообщение не уходит).
+    """
+    if BRAIN_ENGINE is None:
         return False
-    eff = tick.get("effective_decision")
-    if isinstance(eff, dict):
-        if str(eff.get("action", "")).lower() in ("message", "send", "reach_out"):
-            return True
-        if eff.get("should_send") is True:
-            return True
-    if tick.get("should_send") is True or tick.get("send") is True:
-        return True
-    dec = tick.get("decision")
-    if isinstance(dec, dict) and str(dec.get("action", "")).lower() in ("message", "send", "reach_out"):
-        return True
-    return str(dec or "").lower() in ("message", "send", "reach_out")
-
-
-async def _send_proactive_now(app_obj: Application, user_id: int, scope_id: str, recent: list[dict[str, str]], tick: dict[str, Any] | None) -> None:
-    world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id) if BRAIN_ENGINE is not None else None
-    last_u = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
-    p_lang = detect_user_lang(None, last_u) if "detect_user_lang" in globals() else "ru"
-    eff = (tick or {}).get("effective_decision") if isinstance(tick, dict) else {}
-    intent = (eff.get("intention") if isinstance(eff, dict) else None) or "talk"
-    note = (
-        f"\n\n[Инициатива ({intent}): ты сама пишешь собеседнику первой после паузы на русском языке. "
-        "Напиши тёплое, живое сообщение (2-4 предложения), мягко вспомнив деталь из прошлых разговоров.]"
+    world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id)
+    state_snapshot = await snapshot_for_prompt(BRAIN_ENGINE, scope_id)
+    last_user_txt = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
+    p_lang = detect_user_lang(None, last_user_txt)
+    why = proactive_intention_note(proactive_intention(tick), p_lang)
+    init_note = (
+        f"\n\n[Инициатива: ты сама пишешь собеседнику первой после паузы строго на языке его прошлых реплик. {why} Напиши тёплое, живое сообщение (2–4 предложения), мягко вспомнив деталь из прошлых разговоров.]"
         if p_lang == "ru"
-        else f"\n\n[Initiative ({intent}): reach out first after a pause in the user's language (2-4 warm sentences recalling an earlier detail).]"
+        else f"\n\n[Initiative: you are reaching out first after a pause strictly in the exact language of the user's messages. {why} Write a warm, natural, slightly playful message (2–4 sentences) recalling a detail from earlier.]"
     )
-    trig_txt = "[Напиши мне первой прямо сейчас без вступлений.]" if p_lang == "ru" else "[Reach out to me first right now.]"
-    sys_p = SFW_FLIRT_SYSTEM_PROMPT + _format_brain_context(tick, world_ctx) + note
-    text = await _call_llm([{"role": "system", "content": sys_p}, *recent, {"role": "user", "content": trig_txt}], max_tokens=2500)
-    await app_obj.bot.send_message(chat_id=user_id, text=text)
-    HISTORY.append(user_id, "assistant", text)
-    if BRAIN_ENGINE is not None:
-        await BRAIN_ENGINE.record_assistant_reply(
-            scope_id=scope_id,
-            reply_id=f"proactive:{int(time.time())}",
-            reply_text=text,
-            is_proactive=True,
-        )
+    trig = {"role": "user", "content": "[Напиши мне первой прямо сейчас.]" if p_lang == "ru" else "[Reach out to me first right now in my language.]"}
+    thought = await _thought_line(scope_id)
+    sys_prompt = await _persona_prompt(user_id) + _format_brain_context(state_snapshot, world_ctx, None, (thought,)) + init_note
+    proactive_text = await _call_llm(
+        [{"role": "system", "content": sys_prompt}, *recent, trig],
+        max_tokens=2500,
+    )
+    # Проверка на повтор уже заданного вопроса — до отправки, а не после.
+    recorded = await BRAIN_ENGINE.record_assistant_reply(
+        scope_id=scope_id,
+        reply_id=f"proactive:{int(time.time())}",
+        reply_text=proactive_text,
+        is_proactive=True,
+    )
+    if not recorded.get("accepted", True):
+        logger.info("Proactive message skipped for user %s: %s", user_id, recorded.get("reason"))
+        return False
+    await app_obj.bot.send_message(chat_id=user_id, text=proactive_text)
+    HISTORY.append(user_id, "assistant", proactive_text)
+    return True
+
+
+async def _send_proactive_if_due(application: Application, user_id: int, recent: list[dict[str, str]]) -> bool:
+    """Один шаг проактива для одного пользователя. Возвращает True, если сообщение ушло."""
+    if BRAIN_ENGINE is None:
+        return False
+    scope_id = f"companion:{hash_telegram_user(user_id)}"
+    # Слот (суточный лимит и кулдаун) занимается до генерации: см. claim_proactive_slot.
+    tick = await claim_proactive_slot(
+        BRAIN_ENGINE,
+        scope_id,
+        silence_hours=HISTORY.hours_since_last_user_message(user_id),
+        min_silence_hours=PROACTIVE_MIN_SILENCE_HOURS,
+    )
+    if tick is None:
+        return False
+    eff = tick.get("effective_decision", {})
+    logger.info("Heartbeat uid=%s action=%s intent=%s score=%s", user_id, eff.get("action"), eff.get("intention"), eff.get("score"))
+    sent = await _send_proactive_now(application, user_id, scope_id, recent, tick)
+    if sent:
+        logger.info("Sent proactive message to user %s", user_id)
+    return sent
 
 
 async def _proactive_heartbeat_loop(application: Application) -> None:
@@ -412,6 +501,11 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
             if BRAIN_ENGINE is not None and LLM_API_KEY:
                 today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
                 do_sleep = today != last_sleep_day
+                if do_sleep and LIFE_AUTOUPDATE:
+                    try:
+                        await advance_draft(BRAIN_ENGINE, _call_llm, BIOGRAPHY)
+                    except Exception:
+                        logger.exception("Advancing Kristina's draft failed")
                 for user_id in STORE.get_active_pro_user_ids():
                     if not STORE.is_age_verified(user_id):
                         continue
@@ -422,14 +516,13 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
                     try:
                         if do_sleep:
                             with contextlib.suppress(Exception):
-                                await BRAIN_ENGINE.run_sleep_consolidation(scope_id=scope_id)
-                        tick = await BRAIN_ENGINE.heartbeat_tick(scope_id=scope_id, commit_proactive_send=True)
-                        eff = tick.get("effective_decision", {}) if isinstance(tick, dict) else {}
-                        logger.info("Heartbeat uid=%s action=%s intent=%s score=%s reason=%s", user_id, eff.get("action"), eff.get("intention"), eff.get("score"), eff.get("reason"))
-                        if not _tick_wants_send(tick):
-                            continue
-                        await _send_proactive_now(application, user_id, scope_id, recent, tick)
-                        logger.info("Sent proactive message to user %s", user_id)
+                                _SLEEP_REPORTS[scope_id] = (
+                                    today,
+                                    await BRAIN_ENGINE.run_sleep_consolidation(scope_id=scope_id),
+                                )
+                        # Кристина обдумывает тему, которая зацепила её в прошлом разговоре.
+                        await think_over_intention(BRAIN_ENGINE, scope_id, _call_llm, BIOGRAPHY, recent)
+                        await _send_proactive_if_due(application, user_id, recent)
                     except Exception:
                         logger.exception("Proactive tick failed for user %s", user_id)
                 if do_sleep:
@@ -482,7 +575,7 @@ async def proactive_check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def post_init(application: Application) -> None:
-    global BRAIN_ENGINE, PROACTIVE_TASK
+    global BRAIN_ENGINE, PROACTIVE_TASK, APPRAISAL_LLM
     brain_store = AsyncSQLiteStateStore(db_path=BRAIN_STATE_DB)
     appraisal_provider = (
         HTTPXChatCompletionsProvider(
@@ -498,7 +591,20 @@ async def post_init(application: Application) -> None:
         llm=appraisal_provider,
         profile=_build_companion_profile(),
     )
+    if appraisal_provider is not None:
+        # Тот же один LLM-вызов оценки, но с состоянием Кристины и чувствами собеседника.
+        # Подмена штатного аппрайзера сохраняет шлюз гомеостаза и учёт энергии внутри ядра.
+        BRAIN_ENGINE.appraiser = CompanionAppraiser(
+            appraisal_provider,
+            profile=BRAIN_ENGINE.profile,
+            clock=BRAIN_ENGINE.clock,
+        )
+    APPRAISAL_LLM = appraisal_provider
     await BRAIN_ENGINE.start()
+    try:
+        await ensure_seed_draft(BRAIN_ENGINE)
+    except Exception:
+        logger.exception("Seeding Kristina's draft failed")
     PROACTIVE_TASK = asyncio.create_task(_proactive_heartbeat_loop(application))
     logger.info(
         "BrainEngine + Proactive Heartbeat started (db=%s, chat_model=%s, appraisal_model=%s, slow_modes=True)",
@@ -518,32 +624,35 @@ async def post_shutdown(application: Application) -> None:
         logger.info("BrainEngine shut down cleanly")
 
 
-async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, str]:
+async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, str, float]:
+    """Возвращает (ответ, тег интонации для озвучки, пауза в секундах от реплики собеседника до ответа)."""
     if not LLM_API_KEY:
-        return "Я на связи ✨ Осталось добавить LLM_API_KEY в .env, чтобы я могла отвечать по-настоящему.", ""
+        return "Я на связи ✨ Осталось добавить LLM_API_KEY в .env, чтобы я могла отвечать по-настоящему.", "", 0.0
 
     scope_id = f"companion:{hash_telegram_user(user_id)}"
     recent_history = HISTORY.recent(user_id, limit=HISTORY_MAX_TURNS)
 
     ingest_res: dict[str, Any] | None = None
     world_ctx: dict[str, Any] | None = None
-    dominant_emotion = ""
+    counterpart: Counterpart | None = None
     if BRAIN_ENGINE is not None:
         try:
-            ingest_res = await BRAIN_ENGINE.ingest_message(
-                scope_id=scope_id,
-                event_id=f"tg:{update_id}",
-                user_input=text,
-                history=recent_history,
-            )
+            state_lines = await _state_lines_for_appraisal(scope_id)
+            with appraisal_turn(state_lines) as turn:
+                ingest_res = await BRAIN_ENGINE.ingest_message(
+                    scope_id=scope_id,
+                    event_id=f"tg:{update_id}",
+                    user_input=text,
+                    history=recent_history,
+                )
+            counterpart = turn.counterpart
             world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id)
-            if isinstance(ingest_res, dict) and isinstance(ingest_res.get("fast_state"), dict):
-                dominant_emotion = str(ingest_res["fast_state"].get("dominant_emotion") or "")
         except Exception:
             logger.exception("BrainEngine ingest/world failed for scope=%s", scope_id)
 
-    brain_block = _format_brain_context(ingest_res, world_ctx)
-    system_prompt = SFW_FLIRT_SYSTEM_PROMPT + brain_block + STARS_SERVICE.pop_turn_directive(user_id)
+    thought = await _thought_line(scope_id)
+    brain_block = _format_brain_context(ingest_res, world_ctx, counterpart, (thought,))
+    system_prompt = await _persona_prompt(user_id) + brain_block + STARS_SERVICE.pop_turn_directive(user_id)
     messages = [{"role": "system", "content": system_prompt}, *recent_history, {"role": "user", "content": text}]
     reply = await _call_llm(messages, max_tokens=2500)
 
@@ -561,7 +670,23 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
         except Exception:
             logger.exception("BrainEngine record_assistant_reply failed for scope=%s", scope_id)
 
-    return reply, dominant_emotion
+    voice_tag = voice_tag_for(ingest_res, axis_baseline(BRAIN_ENGINE), counterpart.need if counterpart else "")
+    return reply, voice_tag, paced_delay_seconds(ingest_res, REPLY_PACING_SCALE)
+
+
+def _deliver_paced(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, started: float, target_delay: float, send: Any) -> None:
+    """Ставит ответ в очередь чата: индикатор набора до конца паузы, затем отправка.
+
+    Пауза отсчитывается от момента получения реплики, поэтому время работы LLM в неё уже входит.
+    Обработчик не ждёт доставку: иначе пауза одного собеседника задерживала бы всех остальных.
+    """
+
+    async def job() -> None:
+        remaining = target_delay - (time.monotonic() - started)
+        await type_for(lambda: context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING), remaining)
+        await send()
+
+    DELIVERY.submit(chat_id, job, create_task=lambda coro: context.application.create_task(coro, update=update))
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -635,7 +760,7 @@ async def scene_pick_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     with contextlib.suppress(Exception):
         await context.bot.send_chat_action(chat_id=query.message.chat_id, action=ChatAction.TYPING)
     try:
-        reply, _ = await generate_reply(user.id, update.update_id, opener_text)
+        reply, _, _ = await generate_reply(user.id, update.update_id, opener_text)
     except Exception:
         logger.exception("Scene opener LLM failed for user %s", user.id)
         return
@@ -698,6 +823,7 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if user and msg:
         lang = detect_user_lang(user.language_code)
         HISTORY.clear(user.id)
+        MEMORY.clear(user.id)
         await msg.reply_text("Контекст текущей сессии очищен." if lang == "ru" else "Current session context cleared.")
 
 
@@ -724,31 +850,39 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await STARS_SERVICE.send_paywall_prompt(chat_id=msg.chat_id, user_id=user.id, lang=lang)
         return
 
+    started = time.monotonic()
     with contextlib.suppress(Exception):
         await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
 
-    dominant_emotion = ""
+    voice_tag = ""
+    target_delay = 0.0
     try:
-        reply, dominant_emotion = await generate_reply(user.id, update.update_id, msg.text)
+        reply, voice_tag, target_delay = await generate_reply(user.id, update.update_id, msg.text)
     except Exception:
         logger.exception("LLM generation failed for user %s", user.id)
         reply = ("Чуть задумалась и потеряла нить — повтори, пожалуйста, ещё раз?" if detect_user_lang(user.language_code, getattr(msg, "text", "") or "") == "ru" else "Lost my train of thought for a second — say that again? ✨")
 
-    await msg.reply_text(reply + STARS_SERVICE.pop_turn_footer(user.id))
+    footer = STARS_SERVICE.pop_turn_footer(user.id)
 
-    if TTS_FEATURE_ENABLED and HISTORY.is_tts_enabled(user.id):
-        tts_q = STORE.check_and_consume_quota(user.id, action="tts")
-        if tts_q.allowed:
-            with contextlib.suppress(Exception):
-                await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.RECORD_VOICE)
-            audio = await synthesize_voice_bytes(reply, dominant_emotion=dominant_emotion)
-            if audio:
-                buf = io.BytesIO(audio)
-                buf.name = "kristina_voice.mp3"
-                await msg.reply_voice(voice=buf, filename="kristina_voice.mp3")
-        else:
-            HISTORY.set_tts_enabled(user.id, False)
-            await msg.reply_text(tts_q.reason)
+    async def send() -> None:
+        await msg.reply_text(reply + footer)
+
+        if TTS_FEATURE_ENABLED and HISTORY.is_tts_enabled(user.id):
+            tts_q = STORE.check_and_consume_quota(user.id, action="tts")
+            if tts_q.allowed:
+                with contextlib.suppress(Exception):
+                    await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.RECORD_VOICE)
+                audio = await synthesize_voice_bytes(reply, voice_tag=voice_tag)
+                if audio:
+                    buf = io.BytesIO(audio)
+                    buf.name = "kristina_voice.mp3"
+                    await msg.reply_voice(voice=buf, filename="kristina_voice.mp3")
+            else:
+                HISTORY.set_tts_enabled(user.id, False)
+                await msg.reply_text(tts_q.reason)
+
+    _deliver_paced(update, context, msg.chat_id, started, target_delay, send)
+    context.application.create_task(_refresh_long_memory(user.id), update=update)
 
 
 
@@ -794,6 +928,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await STARS_SERVICE.send_paywall_prompt(chat_id=msg.chat_id, user_id=user.id, lang=v_lang)
         return
 
+    started = time.monotonic()
     with contextlib.suppress(Exception):
         await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
 
@@ -815,13 +950,20 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await msg.reply_text(safe_reply)
         return
 
+    target_delay = 0.0
     try:
-        reply, _ = await generate_reply(user.id, update.update_id, (f"[Голосовое сообщение пользователя]: {transcript}" if detect_user_lang(user.language_code, transcript) == "ru" else f"[User voice message]: {transcript}"))
+        reply, _, target_delay = await generate_reply(user.id, update.update_id, (f"[Голосовое сообщение пользователя]: {transcript}" if detect_user_lang(user.language_code, transcript) == "ru" else f"[User voice message]: {transcript}"))
     except Exception:
         logger.exception("LLM generation failed for voice user %s", user.id)
         reply = ("Чуть задумалась и потеряла нить — повтори, пожалуйста, ещё раз?" if detect_user_lang(user.language_code, getattr(msg, "text", "") or "") == "ru" else "Lost my train of thought for a second — say that again? ✨")
 
-    await msg.reply_text(reply + STARS_SERVICE.pop_turn_footer(user.id))
+    footer = STARS_SERVICE.pop_turn_footer(user.id)
+
+    async def send() -> None:
+        await msg.reply_text(reply + footer)
+
+    _deliver_paced(update, context, msg.chat_id, started, target_delay, send)
+    context.application.create_task(_refresh_long_memory(user.id), update=update)
 
 
 def main() -> None:
@@ -850,6 +992,8 @@ def main() -> None:
         call_llm=_call_llm,
         base_system_prompt=SFW_FLIRT_SYSTEM_PROMPT,
         landing_url=LANDING_URL,
+        get_sleep_report=_todays_sleep_report,
+        get_draft_line=_draft_line_for_dreams,
     )
     app.add_handler(CallbackQueryHandler(age_confirm_cb, pattern=r"^age_confirm_18$"))
     app.add_handler(CallbackQueryHandler(scene_pick_cb, pattern=r"^scene_pick:"))

@@ -1,0 +1,401 @@
+"""Сны: материал из dream_seed, утро по времени собеседника и тишина ядра (реальное ядро, без сети).
+
+Запуск из корня репозитория: python -m pytest tests/test_dreams.py
+"""
+
+import asyncio
+import sqlite3
+import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+pytest.importorskip("kristina_brain")
+
+from kristina_brain import AI_COMPANION_PACK, AsyncSQLiteStateStore, BrainEngine  # noqa: E402
+from kristina_brain.appraisal import Appraisal  # noqa: E402
+from kristina_brain.clock import FixedClock  # noqa: E402
+from kristina_brain.modes import DEFAULT_MODE_DEFINITIONS  # noqa: E402
+
+from brain_context import mode_deviations, silence_reason  # noqa: E402
+from dream_seed import dream_material_block, dream_material_lines, is_dream_morning  # noqa: E402
+from kristina_sfw_billing import hash_telegram_user  # noqa: E402
+
+MORNING = datetime(2026, 12, 1, 7, 0, tzinfo=timezone.utc)  # 08:00 в Стокгольме, окно снов по UTC
+NIGHT = datetime(2026, 12, 2, 1, 0, tzinfo=timezone.utc)  # 02:00 в Стокгольме
+SCOPE = "companion:test"
+
+
+def _ap(reaction: str, intensity: float = 0.7, **extra: Any) -> Appraisal:
+    return Appraisal(reaction=reaction, intensity=intensity, source_quote="", interest_action="keep",
+                     topic="разговор", reflection="мысль", **extra)
+
+
+class Session:
+    def __init__(self, start: datetime) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.clock = FixedClock(start, default_tz="Europe/Stockholm")
+        store = AsyncSQLiteStateStore(str(self.tmp / "brain.db"))
+        self.engine = BrainEngine(store, llm=None, profile=AI_COMPANION_PACK, clock=self.clock)
+        self._n = 0
+
+    async def __aenter__(self) -> "Session":
+        await self.engine.start()
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.engine.shutdown()
+        self._tmp.cleanup()
+
+    async def say(self, reaction: str, intensity: float = 0.7, scope: str = SCOPE, **extra: Any) -> dict[str, Any]:
+        self._n += 1
+        return await self.engine.ingest_message(
+            scope_id=scope, event_id=f"m{self._n}", user_input="реплика", explicit_appraisal=_ap(reaction, intensity, **extra)
+        )
+
+    async def quarrel(self, scope: str = SCOPE) -> None:
+        for _ in range(3):
+            self.clock.advance(minutes=2)
+            await self.say("frustration", 0.9, scope)
+
+
+# ---------- материал сна ----------
+
+REPORT = {
+    "scope_id": SCOPE,
+    "homeostasis": {"rails": {"v_vital": 1.0}, "regime": "full_agency"},
+    "dream_seed": {
+        "dominant_themes": ["abandonment_wound", "empathy_963"],
+        "sensory_fragments": ["Коломбо", "домик у океана"],
+        "creative_draft_bridge": None,
+        "vividness": 0.31,
+    },
+}
+
+
+def test_dream_material_uses_imagery_with_the_sign_of_the_deviation() -> None:
+    healed = dream_material_lines(REPORT, {"abandonment_wound": -0.08, "empathy_963": 0.08})
+    assert healed[0] == "Настроение и образы: её ждут и встречают; чувство, что она не одна; близость и понимание без слов"
+    hurt = dream_material_lines(REPORT, {"abandonment_wound": 0.09, "empathy_963": 0.0})
+    assert hurt[0] == "Настроение и образы: ожидание на перроне: кто-то опаздывает или уходит"
+    # без отклонений по одному имени моды образ не строится
+    assert not any(line.startswith("Настроение") for line in dream_material_lines(REPORT))
+
+
+def test_dream_material_carries_world_details_draft_and_vividness_without_technical_names() -> None:
+    draft = "Твой активный черновик/проект «Паромы» (черновик): «Паром уходит ровно в семь.»."
+    lines = dream_material_lines(REPORT, {"abandonment_wound": -0.08, "empathy_963": 0.08}, draft)
+    assert "Место и детали из мира собеседника: Коломбо; домик у океана" in lines
+    assert any("«Паромы»" in line for line in lines)
+    assert not any(line.startswith("Яркость") for line in lines)  # обычная яркость строки не даёт
+    block = dream_material_block(lines)
+    assert block.startswith("Материал сна из её ночной памяти")
+    for technical in list(DEFAULT_MODE_DEFINITIONS) + ["rails", "v_vital", "full_agency", "0.31"]:
+        assert technical not in block
+
+    vivid = dict(REPORT, dream_seed=dict(REPORT["dream_seed"], vividness=0.7))
+    assert dream_material_lines(vivid)[-1] == "Яркость: сон особенно яркий, запомнился до мелочей"
+
+
+def test_no_dream_seed_means_no_material() -> None:
+    assert dream_material_lines(None) == []
+    assert dream_material_lines({"dream_seed": None}) == []
+    assert dream_material_block([]) == ""
+
+
+def test_real_consolidation_report_becomes_material() -> None:
+    async def run() -> None:
+        async with Session(MORNING) as s:
+            await s.say("warmth", 0.9, detected_location="Коломбо", detected_timezone="Asia/Colombo",
+                        environment_cue="домик у океана")
+            s.clock.advance(hours=20)
+            report = await s.engine.run_sleep_consolidation(SCOPE)
+            assert report["dream_seed"] is not None
+            lines = dream_material_lines(report, await mode_deviations(s.engine, SCOPE))
+            assert any(line.startswith("Настроение и образы") for line in lines)
+            assert any("Коломбо" in line and "домик у океана" in line for line in lines)
+            assert "перрон" not in " ".join(lines)  # после тепла «раны» ниже нормы — образов потери нет
+
+    asyncio.run(run())
+
+
+# ---------- утро ----------
+
+WINDOW = dict(utc_start=6, utc_end=9, local_start=8, local_end=11)
+
+
+def test_morning_follows_the_users_local_time_when_known() -> None:
+    at_utc_7 = datetime(2026, 12, 1, 7, 0, tzinfo=timezone.utc)
+    # часовой пояс неизвестен — прежнее окно по UTC
+    assert is_dream_morning(at_utc_7, None, **WINDOW)
+    assert is_dream_morning(at_utc_7, {"counterparty_local_iso": None}, **WINDOW)
+    assert not is_dream_morning(at_utc_7.replace(hour=12), {}, **WINDOW)
+    # Нью-Йорк: в 07:00 UTC там 02:00 — не время, хотя окно по UTC открыто
+    assert not is_dream_morning(at_utc_7, {"counterparty_local_iso": "2026-12-01T02:00:00-05:00"}, **WINDOW)
+    # в 14:00 UTC там 09:00 — его утро, хотя окно по UTC закрыто
+    assert is_dream_morning(at_utc_7.replace(hour=14), {"counterparty_local_iso": "2026-12-01T09:00:00-05:00"}, **WINDOW)
+    # Лос-Анджелес: в 06:00 UTC там 22:00 — поздний вечер, сон ждёт его утра
+    assert not is_dream_morning(at_utc_7.replace(hour=6), {"counterparty_local_iso": "2026-11-30T22:00:00-08:00"}, **WINDOW)
+    # Коломбо: его утро (03:00 UTC) формально подходит, но это ночь Кристины — её отсечёт проверка тишины;
+    # зато в общее окно по UTC у него день (12:30), и сон уходит
+    assert is_dream_morning(at_utc_7.replace(hour=3), {"counterparty_local_iso": "2026-12-01T08:30:00+05:30"}, **WINDOW)
+    assert is_dream_morning(at_utc_7, {"counterparty_local_iso": "2026-12-01T12:30:00+05:30"}, **WINDOW)
+    # вне обоих окон — нет
+    assert not is_dream_morning(at_utc_7.replace(hour=10), {"counterparty_local_iso": "2026-12-01T15:30:00+05:30"}, **WINDOW)
+    # битое значение — возвращаемся к окну по UTC
+    assert is_dream_morning(at_utc_7, {"counterparty_local_iso": "не дата"}, **WINDOW)
+
+
+def test_user_in_asia_gets_the_dream_when_kristina_wakes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Утро в Коломбо — ночь в Стокгольме: сон уходит, когда Кристина проснётся, а у него ещё день."""
+
+    async def run() -> None:
+        async with Session(MORNING - timedelta(hours=10)) as s:
+            uid = 505
+            scope = f"companion:{hash_telegram_user(uid)}"
+            await s.say("warmth", 0.9, scope, detected_location="Коломбо", detected_timezone="Asia/Colombo")
+            env = _dream_setup(s, monkeypatch)
+            env.history.append(uid, "user", "вчерашняя реплика")
+
+            s.clock.advance(hours=6)  # 03:00 UTC: в Коломбо 08:30, в Стокгольме 04:00 — она спит
+            await env.tick()
+            assert env.app.sent == []
+
+            s.clock.advance(hours=4)  # 07:00 UTC: в Коломбо 12:30, в Стокгольме 08:00
+            await env.tick()
+            assert [chat for chat, _ in env.app.sent] == [uid]
+
+    asyncio.run(run())
+
+
+# ---------- тишина ----------
+
+
+def test_calm_morning_is_not_silence() -> None:
+    async def run() -> None:
+        async with Session(MORNING) as s:
+            await s.say("neutral")
+            s.clock.advance(hours=1)
+            assert await silence_reason(s.engine, SCOPE) == ""
+
+    asyncio.run(run())
+
+
+def test_after_a_quarrel_she_wants_space() -> None:
+    async def run() -> None:
+        async with Session(MORNING) as s:
+            await s.quarrel()
+            assert await silence_reason(s.engine, SCOPE) == "wants_space"
+
+    asyncio.run(run())
+
+
+def test_cooldown_does_not_hide_her_need_for_space() -> None:
+    """Ядро проверяет кулдаун раньше дистанции: по причине из тика тишину было бы не видно."""
+
+    async def run() -> None:
+        async with Session(MORNING) as s:
+            for _ in range(4):
+                s.clock.advance(minutes=3)
+                await s.say("warmth", 0.9)
+            s.clock.advance(hours=2, minutes=30)  # ядро само не даёт слот раньше 2 ч после реплики собеседника
+            claimed = await s.engine.heartbeat_tick(SCOPE, commit_proactive_send=True)
+            assert claimed["effective_decision"]["action"] == "message"
+            await s.quarrel()
+            masked = await s.engine.heartbeat_tick(SCOPE, commit_proactive_send=False)
+            assert masked["effective_decision"]["reason"] == "cooldown"
+            assert await silence_reason(s.engine, SCOPE) == "wants_space"
+
+    asyncio.run(run())
+
+
+def test_night_on_either_side_is_silence() -> None:
+    async def run() -> None:
+        async with Session(NIGHT) as s:  # ночь у Кристины
+            await s.say("neutral")
+            assert await silence_reason(s.engine, SCOPE) == "quiet_hours"
+        async with Session(MORNING) as s:  # у неё 08:00, у собеседника в Нью-Йорке 02:00
+            await s.say("warmth", detected_location="Нью-Йорк", detected_timezone="America/New_York")
+            assert await silence_reason(s.engine, SCOPE) == "counterparty_quiet_hours"
+
+    asyncio.run(run())
+
+
+def test_requested_pause_is_silence() -> None:
+    async def run() -> None:
+        async with Session(MORNING) as s:
+            await s.say("neutral")
+            await s.engine.record_assistant_reply(scope_id=SCOPE, reply_id="r1", reply_text="Хорошо, не тревожу.",
+                                                  pause_hours=6)
+            assert await silence_reason(s.engine, SCOPE) == "user_requested_space"
+            s.clock.advance(hours=7)
+            assert await silence_reason(s.engine, SCOPE) == ""
+
+    asyncio.run(run())
+
+
+# ---------- дневник снов целиком (нужен python-telegram-bot) ----------
+
+
+class _History:
+    """Минимальная история с той же таблицей messages, что у бота."""
+
+    def __init__(self, db_path: str, now: datetime) -> None:
+        self.db_path = db_path
+        self._now = now
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, tg_user_id INTEGER, "
+                         "role TEXT, content TEXT, created_at TEXT)")
+
+    def append(self, uid: int, role: str, content: str) -> None:
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("INSERT INTO messages (tg_user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+                         (uid, role, content, (self._now - timedelta(hours=10)).isoformat()))
+
+    def recent(self, uid: int, limit: int = 20) -> list[dict[str, str]]:
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute("SELECT role, content FROM messages WHERE tg_user_id = ? ORDER BY id DESC LIMIT ?",
+                                (uid, limit)).fetchall()
+        return [{"role": r[0], "content": r[1]} for r in reversed(rows)]
+
+
+class _App:
+    def __init__(self) -> None:
+        self.handlers: list[Any] = []
+        self.sent: list[tuple[int, str]] = []
+        self.bot = SimpleNamespace(send_message=self._send, send_video=self._video)
+
+    def add_handler(self, handler: Any) -> None:
+        self.handlers.append(handler)
+
+    async def _send(self, chat_id: int, text: str) -> None:
+        self.sent.append((chat_id, text))
+
+    async def _video(self, chat_id: int, video: str, caption: str | None = None) -> None:
+        self.sent.append((chat_id, caption or ""))
+
+    def command(self, name: str) -> Any:
+        return next(h.callback for h in self.handlers if name in getattr(h, "commands", ()))
+
+
+def _dream_setup(s: Session, monkeypatch: pytest.MonkeyPatch, pro: bool = True) -> SimpleNamespace:
+    pytest.importorskip("telegram")
+    import dream_diary
+
+    monkeypatch.setattr(dream_diary, "_utc_now", lambda: s.clock.now_utc())
+    history = _History(str(s.tmp / "history.db"), s.clock.now_utc())
+    prompts: list[str] = []
+    consolidations: list[str] = []
+    original = s.engine.run_sleep_consolidation
+
+    async def counted(scope_id: str = "default", **kw: Any) -> dict[str, Any]:
+        consolidations.append(scope_id)
+        return await original(scope_id, **kw)
+
+    s.engine.run_sleep_consolidation = counted  # type: ignore[method-assign]
+
+    async def call_llm(messages: list[dict[str, str]], max_tokens: int = 2500) -> str:
+        prompts.append(messages[0]["content"])
+        return "Мне приснился твой берег."
+
+    async def draft_line() -> str:
+        return "Твой активный черновик/проект «Паромы» (черновик): «Паром уходит ровно в семь.»."
+
+    reports: dict[str, dict[str, Any]] = {}
+    app = _App()
+    tick = dream_diary.register_dream_handlers(
+        app,
+        dream_store=dream_diary.DreamDiaryStore(str(s.tmp / "dreams.db")),
+        entitlement_store=SimpleNamespace(is_age_verified=lambda uid: True, is_pro=lambda uid: pro, admin_ids=set()),
+        history_store=history,
+        get_brain_engine=lambda: s.engine,
+        call_llm=call_llm,
+        base_system_prompt="ПЕРСОНА",
+        landing_url="https://example.test",
+        get_sleep_report=reports.get,
+        get_draft_line=draft_line,
+    )
+    return SimpleNamespace(tick=tick, app=app, history=history, prompts=prompts, reports=reports,
+                           consolidations=consolidations, module=dream_diary)
+
+
+def test_morning_dream_goes_to_the_calm_user_and_skips_the_one_she_needs_space_from(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        async with Session(MORNING - timedelta(hours=10)) as s:
+            calm, hurt = 101, 202
+            calm_scope, hurt_scope = (f"companion:{hash_telegram_user(u)}" for u in (calm, hurt))
+            await s.say("warmth", 0.9, calm_scope, detected_location="Казань")
+            await s.quarrel(hurt_scope)
+            env = _dream_setup(s, monkeypatch)
+            for uid in (calm, hurt):
+                env.history.append(uid, "user", "вчерашняя реплика")
+            s.clock.advance(hours=10)  # наступило утро
+            env.reports[calm_scope] = await s.engine.run_sleep_consolidation(calm_scope)
+            env.consolidations.clear()
+
+            await env.tick()
+
+            assert [chat for chat, _ in env.app.sent] == [calm]
+            assert len(env.prompts) == 1
+            prompt = env.prompts[0]
+            assert "Материал сна из её ночной памяти" in prompt
+            assert "Казань" in prompt and "«Паромы»" in prompt
+            assert "Ночная консолидация памяти" not in prompt
+            for technical in list(DEFAULT_MODE_DEFINITIONS) + ["rails", "v_vital", "scope_id"]:
+                assert technical not in prompt
+            # сегодняшний отчёт взят готовым: повторной консолидации для сна не было
+            assert env.consolidations == []
+
+    asyncio.run(run())
+
+
+def test_morning_dream_waits_for_the_users_own_morning(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        async with Session(MORNING - timedelta(hours=10)) as s:
+            uid = 303
+            scope = f"companion:{hash_telegram_user(uid)}"
+            await s.say("warmth", 0.9, scope, detected_location="Нью-Йорк", detected_timezone="America/New_York")
+            env = _dream_setup(s, monkeypatch)
+            env.history.append(uid, "user", "вчерашняя реплика")
+
+            s.clock.advance(hours=10)  # 07:00 UTC: окно по UTC открыто, но в Нью-Йорке 02:00
+            await env.tick()
+            assert env.app.sent == []
+
+            s.clock.advance(hours=7)  # 14:00 UTC: в Нью-Йорке 09:00
+            await env.tick()
+            assert [chat for chat, _ in env.app.sent] == [uid]
+
+    asyncio.run(run())
+
+
+def test_dream_command_is_declined_gently_while_she_needs_space(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        async with Session(MORNING) as s:
+            uid = 404
+            await s.quarrel(f"companion:{hash_telegram_user(uid)}")
+            env = _dream_setup(s, monkeypatch)
+            env.history.append(uid, "user", "вчерашняя реплика")
+            replies: list[str] = []
+
+            async def reply_text(text: str, **kw: Any) -> None:
+                replies.append(text)
+
+            update = SimpleNamespace(effective_user=SimpleNamespace(id=uid, language_code="ru"),
+                                     effective_message=SimpleNamespace(reply_text=reply_text, chat_id=uid))
+            context = SimpleNamespace(args=[], bot=SimpleNamespace(send_chat_action=env.app.bot.send_message))
+            await env.app.command("dream")(update, context)
+
+            assert replies == [env.module.DREAM_KEPT_PRIVATE_RU]
+            assert env.prompts == [] and env.app.sent == []
+
+    asyncio.run(run())
