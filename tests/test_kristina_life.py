@@ -33,8 +33,13 @@ from kristina_life import (  # noqa: E402
     ensure_seed_draft,
     feel_draft_day,
     intention_line,
+    PEOPLE_SCOPE,
     life_block,
     load_biography,
+    load_people,
+    parse_people_story,
+    people_day_line,
+    recent_people_stories,
     parse_draft_update,
     think_over_intention,
 )
@@ -111,7 +116,7 @@ def test_draft_advances_once_a_day_and_survives_a_bad_answer() -> None:
             llm = _llm(same_text)
             day = await advance_draft(s.engine, llm, "- Тебе 25.")
             assert day == {"title": SEED_DRAFT["title"], "status_note": "черновик — переписала начало",
-                           "outcome": "progress", "feeling": ""}  # без outcome — обычный рабочий день
+                           "outcome": "progress", "feeling": "", "people": None}  # без outcome — обычный рабочий день
             assert "переписала начало" in await current_draft_line(s.engine)
             assert len(await s.engine.get_artifacts(LIFE_SCOPE, limit=5)) == 1  # тот же текст обновлён
             assert SEED_DRAFT["title"] in llm.calls[0][1]["content"]
@@ -301,3 +306,103 @@ def test_mode_deltas_never_touch_relationship_modes() -> None:
     relationship = {"withdrawal_147", "abandonment_wound", "social_overload", "invisibility_wound", "empathy_963", "crisis_957"}
     for deltas in OUTCOME_MODE_DELTAS.values():
         assert not relationship & set(deltas)
+
+
+
+# ---------- люди в её жизни ----------
+
+PEOPLE_FILE = ROOT / "kristina_people.md"
+
+
+def test_people_file_gives_names_and_descriptions() -> None:
+    text, names = load_people(PEOPLE_FILE)
+    assert names == ("Магнус", "Ингрид", "Юсеф")
+    assert "редактор" in text and "подруга" in text and "бариста" in text
+    assert load_people(ROOT / "нет-такого-файла.md") == ("", ())
+
+
+def test_people_story_is_validated_against_known_names() -> None:
+    names = ("Магнус", "Ингрид", "Юсеф")
+    assert parse_people_story({"who": "Ингрид", "what": "Опять переезжает,\nзвала помогать.", "tone": "BAD"}, names) == {
+        "who": "Ингрид", "what": "Опять переезжает, звала помогать.", "tone": "bad"}
+    assert parse_people_story({"who": "Магнусу", "what": "Позвонил.", "tone": "?"}, names)["who"] == "Магнус"
+    assert parse_people_story({"who": "Оскар", "what": "Новый человек."}, names) is None  # выдуманный
+    assert parse_people_story({"who": "Ингрид", "what": ""}, names) is None
+    assert parse_people_story(None, names) is None
+    assert parse_people_story({"who": "Кто угодно", "what": "Без списка имён — принимаем."})["tone"] == "neutral"
+
+
+def test_daily_prompt_includes_people_and_their_recent_stories() -> None:
+    from kristina_life import draft_update_messages
+
+    text, _ = load_people(PEOPLE_FILE)
+    history = [{"day": "2026-12-07", "who": "Ингрид", "what": "Решила переехать в Гётеборг.", "tone": "neutral"}]
+    system, user = (m["content"] for m in draft_update_messages("- Тебе 25.", {"title": "Т"}, text, history))
+    assert "Люди в твоей жизни" in system and "Магнус" in system
+    assert "people" in user and "В большинстве дней ничего особенного" in user and "Продолжай их истории" in user
+    assert "2026-12-07 Ингрид: Решила переехать в Гётеборг." in user
+    plain = draft_update_messages("", {"title": "Т"})[1]["content"]
+    assert "people" not in plain  # без файла людей модель о них не спрашивают
+
+
+def test_advance_draft_stores_the_story_and_continues_it_next_day() -> None:
+    async def run() -> None:
+        async with Session() as s:
+            text, names = load_people(PEOPLE_FILE)
+            day1 = {"title": "Паромы", "excerpt": "Отрывок.", "status_note": "черновик", "outcome": "progress",
+                    "people": {"who": "Ингрид", "what": "Решила переехать в Гётеборг.", "tone": "neutral"}}
+            result = await advance_draft(s.engine, _llm(day1), "", text, names)
+            assert result["people"] == {"who": "Ингрид", "what": "Решила переехать в Гётеборг.", "tone": "neutral"}
+            s.clock.advance(hours=24)
+            llm = _llm({**day1, "people": {"who": "Ингрид", "what": "Передумала, остаётся.", "tone": "good"}})
+            await advance_draft(s.engine, llm, "", text, names)
+            assert "Решила переехать в Гётеборг." in llm.calls[0][1]["content"]  # вчерашняя история передана
+            stories = await recent_people_stories(s.engine)
+            assert [st["what"] for st in stories] == ["Передумала, остаётся.", "Решила переехать в Гётеборг."]
+            s.clock.advance(hours=24)
+            quiet = await advance_draft(s.engine, _llm({**day1, "people": None}), "", text, names)
+            assert quiet["people"] is None
+            assert len(await s.engine.get_artifacts(PEOPLE_SCOPE, limit=10)) == 2  # тихий день ничего не пишет
+
+    asyncio.run(run())
+
+
+def test_life_block_shows_people_today_and_recently() -> None:
+    text, _ = load_people(PEOPLE_FILE)
+    today = {"who": "Магнус", "what": "Вернул текст с пометками красной ручкой.", "tone": "neutral"}
+    earlier = [today, {"who": "Ингрид", "what": "Передумала переезжать.", "tone": "good"}]
+    block = life_block("- Тебе 25.", "", {"outcome": "progress", "people": today}, text, earlier)
+    assert "Люди в твоей жизни:" in block and "- Юсеф — бариста" in block
+    assert "- Новость от близких — Магнус: «Вернул текст с пометками красной ручкой.»" in block
+    assert "- Недавно у близких: Ингрид: Передумала переезжать." in block
+    assert block.count("Вернул текст") == 1  # сегодняшняя история не дублируется в «недавно»
+    assert people_day_line(None) == ""
+
+
+def test_good_and_bad_news_change_only_her_fast_state() -> None:
+    async def felt(tone: str) -> tuple[dict, dict, dict]:
+        async with Session() as s:
+            await s.engine.ingest_message(scope_id=SCOPE, event_id="m1", user_input="привет",
+                                          explicit_appraisal=Appraisal(reaction="neutral", intensity=0.3, source_quote="",
+                                                                       interest_action="keep", topic="t", reflection=""))
+            before = dict((await s.engine.emotions.get_emotional_state(SCOPE))["state"])
+            modes_before = {m.name: m.deviation for m in (await s.engine.modes.snapshot(SCOPE)).values()}
+            story = {"who": "Ингрид", "what": "Попала в больницу, но всё обошлось.", "tone": tone}
+            assert await feel_draft_day(s.engine, SCOPE, {"outcome": "none", "people": story}) is True
+            fast = await s.engine.emotions.get_emotional_state(SCOPE)
+            modes_after = {m.name: m.deviation for m in (await s.engine.modes.snapshot(SCOPE)).values()}
+            return before, dict(fast["state"]), {"modes": {k: modes_after[k] - modes_before[k] for k in modes_after},
+                                                 "recent": fast["recent_experiences"]}
+
+    before, after, extra = asyncio.run(felt("bad"))
+    assert after["anxiety"] > before["anxiety"]
+    assert extra["recent"][-1]["reflection"] == "Ингрид — Попала в больницу, но всё обошлось."
+    assert all(abs(v) < 0.001 for v in extra["modes"].values())  # медленные моды не тронуты
+    before, after, _ = asyncio.run(felt("good"))
+    assert after["happiness"] > before["happiness"]
+
+    async def neutral() -> bool:
+        async with Session() as s:
+            return await feel_draft_day(s.engine, SCOPE, {"outcome": "none", "people": {"who": "Юсеф", "what": "Новый сорт кофе.", "tone": "neutral"}})
+
+    assert asyncio.run(neutral()) is False  # нейтральная новость состояние не меняет

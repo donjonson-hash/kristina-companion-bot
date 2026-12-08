@@ -69,6 +69,8 @@ from kristina_life import (
     feel_draft_day,
     intention_line,
     life_block,
+    load_people,
+    recent_people_stories,
     load_biography,
     think_over_intention,
 )
@@ -115,6 +117,8 @@ PROACTIVE_MIN_SILENCE_HOURS = float(os.getenv("PROACTIVE_MIN_SILENCE_HOURS", "3"
 REPLY_PACING_SCALE = float(os.getenv("REPLY_PACING_SCALE", "0.3"))
 # Биография Кристины: текстовый файл, который можно править без изменения кода.
 BIOGRAPHY_PATH = os.getenv("KRISTINA_BIOGRAPHY_PATH", str(BASE_DIR / "kristina_biography.md"))
+# Люди в её жизни: текстовый файл, строки вида «- Имя — кто это и какой он».
+PEOPLE_PATH = os.getenv("KRISTINA_PEOPLE_PATH", str(BASE_DIR / "kristina_people.md"))
 # Раз в сутки продвигать её текст «в работе» одним LLM-вызовом (1 — да, 0 — оставить как есть).
 LIFE_AUTOUPDATE = os.getenv("KRISTINA_LIFE_AUTOUPDATE", "1") == "1"
 # Через сколько новых сообщений обновлять память о собеседнике (0 — выключить долгую память).
@@ -142,6 +146,7 @@ BRAIN_ENGINE: BrainEngine | None = None
 PROACTIVE_TASK: asyncio.Task[None] | None = None
 DELIVERY = DeliveryQueue()
 BIOGRAPHY = load_biography(BIOGRAPHY_PATH)
+PEOPLE, PEOPLE_NAMES = load_people(PEOPLE_PATH)
 APPRAISAL_LLM: Any = None  # провайдер модели оценки; им же обновляется память о собеседнике
 _MEMORY_BUSY: set[int] = set()
 _MEMORY_DATE_REFRESHED: dict[int, float] = {}
@@ -302,7 +307,12 @@ async def _persona_prompt(user_id: int, today: date | None = None) -> str:
         except Exception:
             logger.exception("Reading Kristina's current draft failed")
     draft_day = MARKS.payload(DRAFT_KEY, utc_day())
-    return SFW_FLIRT_SYSTEM_PROMPT + life_block(BIOGRAPHY, draft_line, draft_day) + memory_block(MEMORY.get(user_id), today)
+    people_history: list[dict[str, str]] = []
+    if BRAIN_ENGINE is not None and PEOPLE:
+        with contextlib.suppress(Exception):
+            people_history = await recent_people_stories(BRAIN_ENGINE)
+    life = life_block(BIOGRAPHY, draft_line, draft_day, PEOPLE, people_history)
+    return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(MEMORY.get(user_id), today)
 
 
 def _todays_sleep_report(scope_id: str) -> dict[str, Any] | None:
@@ -335,14 +345,18 @@ async def _advance_draft_once_today() -> None:
     if MARKS.done(DRAFT_KEY, today):
         return
     try:
-        day = await advance_draft(BRAIN_ENGINE, _call_llm, BIOGRAPHY)
+        day = await advance_draft(BRAIN_ENGINE, _call_llm, BIOGRAPHY, PEOPLE, PEOPLE_NAMES)
     except Exception:
         logger.exception("Advancing Kristina's draft failed")
         return
     if day:
         # Исход дня сохраняется вместе с отметкой: из него собеседники «узнают», как у неё день.
         MARKS.mark(DRAFT_KEY, today, day)
-        logger.info("Kristina's draft day: %s (%s)", day.get("outcome"), day.get("status_note"))
+        story = day.get("people") or {}
+        logger.info(
+            "Kristina's draft day: %s (%s); people: %s %s",
+            day.get("outcome"), day.get("status_note"), story.get("who", "-"), story.get("tone", ""),
+        )
 
 
 async def _feel_draft_day_once(scope_id: str) -> None:
