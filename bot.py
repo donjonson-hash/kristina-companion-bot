@@ -47,6 +47,7 @@ from brain_context import (
     snapshot_for_prompt,
 )
 from companion_appraisal import CompanionAppraiser, Counterpart, appraisal_turn
+from daily_marks import DRAFT_KEY, DailyMarks, sleep_key, utc_day
 from dream_diary import DreamDiaryStore, register_dream_handlers
 from long_memory import LongMemoryStore, memory_block, refresh_memory
 from reply_pacing import DeliveryQueue, paced_delay_seconds, type_for
@@ -127,8 +128,6 @@ DELIVERY = DeliveryQueue()
 BIOGRAPHY = load_biography(BIOGRAPHY_PATH)
 APPRAISAL_LLM: Any = None  # провайдер модели оценки; им же обновляется память о собеседнике
 _MEMORY_BUSY: set[int] = set()
-# Отчёты ночной консолидации за текущие сутки: scope_id -> (день UTC, отчёт). Из них берётся материал сна.
-_SLEEP_REPORTS: dict[str, tuple[str, dict[str, Any]]] = {}
 
 
 class PersistentChatHistory:
@@ -215,6 +214,8 @@ class PersistentChatHistory:
 
 HISTORY = PersistentChatHistory(CHAT_HISTORY_DB)
 MEMORY = LongMemoryStore(CHAT_HISTORY_DB)
+# Что уже сделано за сутки (текст Кристины, ночная консолидация) — переживает перезапуск.
+MARKS = DailyMarks(CHAT_HISTORY_DB)
 
 
 def _derive_base_url(completions_url: str) -> str:
@@ -272,11 +273,41 @@ async def _persona_prompt(user_id: int) -> str:
 
 
 def _todays_sleep_report(scope_id: str) -> dict[str, Any] | None:
-    """Отчёт ночной консолидации, если фоновый цикл уже выполнил её сегодня для этого собеседника."""
-    cached = _SLEEP_REPORTS.get(scope_id)
-    if cached and cached[0] == datetime.now(timezone.utc).strftime("%Y-%m-%d"):
-        return cached[1]
-    return None
+    """Отчёт ночной консолидации, если она уже выполнялась сегодня для этого собеседника."""
+    return MARKS.payload(sleep_key(scope_id), utc_day())
+
+
+def _save_sleep_report(scope_id: str, report: dict[str, Any]) -> None:
+    """Отмечает ночную консолидацию собеседника выполненной сегодня и сохраняет её отчёт."""
+    MARKS.mark(sleep_key(scope_id), utc_day(), report)
+
+
+async def _consolidate_once_today(scope_id: str) -> None:
+    """Ночная консолидация — не чаще раза в сутки, даже если бот перезапускали."""
+    if BRAIN_ENGINE is None or MARKS.done(sleep_key(scope_id), utc_day()):
+        return
+    try:
+        report = await BRAIN_ENGINE.run_sleep_consolidation(scope_id=scope_id)
+    except Exception:
+        logger.exception("Sleep consolidation failed for scope=%s", scope_id)
+        return  # отметки нет — повторим на следующем проходе
+    _save_sleep_report(scope_id, report)
+
+
+async def _advance_draft_once_today() -> None:
+    """Текст Кристины продвигается не чаще раза в сутки; при сбое — повтор на следующем проходе."""
+    if BRAIN_ENGINE is None or not LIFE_AUTOUPDATE:
+        return
+    today = utc_day()
+    if MARKS.done(DRAFT_KEY, today):
+        return
+    try:
+        advanced = await advance_draft(BRAIN_ENGINE, _call_llm, BIOGRAPHY)
+    except Exception:
+        logger.exception("Advancing Kristina's draft failed")
+        return
+    if advanced:
+        MARKS.mark(DRAFT_KEY, today)
 
 
 async def _draft_line_for_dreams() -> str:
@@ -495,17 +526,10 @@ async def _send_proactive_if_due(application: Application, user_id: int, recent:
 
 async def _proactive_heartbeat_loop(application: Application) -> None:
     await asyncio.sleep(45)
-    last_sleep_day = ""
     while True:
         try:
             if BRAIN_ENGINE is not None and LLM_API_KEY:
-                today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-                do_sleep = today != last_sleep_day
-                if do_sleep and LIFE_AUTOUPDATE:
-                    try:
-                        await advance_draft(BRAIN_ENGINE, _call_llm, BIOGRAPHY)
-                    except Exception:
-                        logger.exception("Advancing Kristina's draft failed")
+                await _advance_draft_once_today()
                 for user_id in STORE.get_active_pro_user_ids():
                     if not STORE.is_age_verified(user_id):
                         continue
@@ -514,19 +538,12 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
                         continue
                     scope_id = f"companion:{hash_telegram_user(user_id)}"
                     try:
-                        if do_sleep:
-                            with contextlib.suppress(Exception):
-                                _SLEEP_REPORTS[scope_id] = (
-                                    today,
-                                    await BRAIN_ENGINE.run_sleep_consolidation(scope_id=scope_id),
-                                )
+                        await _consolidate_once_today(scope_id)
                         # Кристина обдумывает тему, которая зацепила её в прошлом разговоре.
                         await think_over_intention(BRAIN_ENGINE, scope_id, _call_llm, BIOGRAPHY, recent)
                         await _send_proactive_if_due(application, user_id, recent)
                     except Exception:
                         logger.exception("Proactive tick failed for user %s", user_id)
-                if do_sleep:
-                    last_sleep_day = today
                 if MORNING_DREAMS_TICK is not None:
                     await MORNING_DREAMS_TICK()
                 with contextlib.suppress(Exception):
@@ -993,6 +1010,7 @@ def main() -> None:
         base_system_prompt=SFW_FLIRT_SYSTEM_PROMPT,
         landing_url=LANDING_URL,
         get_sleep_report=_todays_sleep_report,
+        save_sleep_report=_save_sleep_report,
         get_draft_line=_draft_line_for_dreams,
     )
     app.add_handler(CallbackQueryHandler(age_confirm_cb, pattern=r"^age_confirm_18$"))
