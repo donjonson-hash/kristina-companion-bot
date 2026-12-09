@@ -6,4 +6,4 @@ aiosqlite>=0.20.0
 fastapi>=0.115.0
 uvicorn>=0.30.0
 edge-tts>=6.1.12
-kristina-brain-core @ git+https://github.com/donjonson-hash/kristina-brain-core.git@v1.8.1
+kristina-brain-core @ git+https://github.com/donjonson-hash/kristina-brain-core.git@v1.9.0
