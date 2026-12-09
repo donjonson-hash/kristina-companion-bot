@@ -115,9 +115,8 @@ def test_annoyance_at_the_world_is_concern_not_frustration() -> None:
     assert "реплика встревожила" in _line(block, "Отклик")
     assert _line(block, "Собеседник сейчас") == "- Собеседник сейчас: устал и зол на начальника"
     assert _line(block, "Собеседнику сейчас нужно") == "- Собеседнику сейчас нужно: выговориться"
-    # потребность собеседника задаёт и форму ответа
-    assert "оставляя место ему" in _line(block, "Форма")
-    assert "можно развёрнуто" not in _line(block, "Форма")
+    # потребность собеседника входит в блок как контекст для настроения, без строки «Форма»
+    assert _line(block, "Форма") == ""
     # Кристина не отдаляется: дистанции и «осадка» нет
     assert "сдержаннее и короче" not in block
     assert _line(block, "Фон") == ""
@@ -129,7 +128,8 @@ def test_rudeness_aimed_at_her_stays_frustration() -> None:
     assert out["res"]["appraisal"]["reaction"] == "frustration"
     assert out["counterpart"].aimed_at_kristina is True
     assert "реплика задела" in _line(out["block"], "Отклик")
-    assert "сдержаннее и короче обычного" in _line(out["block"], "Форма")
+    # сдержанность приходит из настроения; строки «Форма» больше нет
+    assert "Форма:" not in out["block"]
     # need=talk не добавляет подсказку
     assert _line(out["block"], "Собеседнику сейчас нужно") == ""
 
@@ -172,7 +172,8 @@ def test_thought_and_user_description_follow_the_users_language() -> None:
     block = out["block"]
     assert _line(block, "Внутренняя мысль") == f"- Внутренняя мысль Кристины: {english['reflection']}"
     assert _line(block, "Собеседник сейчас") == "- Собеседник сейчас: exhausted after a long shift"
-    assert "бережно и коротко" in _line(block, "Форма")
+    assert "поддержка" in _line(block, "Собеседнику сейчас нужно")
+    assert "Форма:" not in block
 
 
 def test_core_still_accounts_for_the_llm_call() -> None:
@@ -181,7 +182,7 @@ def test_core_still_accounts_for_the_llm_call() -> None:
     out = asyncio.run(_turn(warm))
     assert out["res"]["homeostasis"]["last_gate_code"] == "COGNITIVE_CONSUMED"
     assert "близость и тепло" in _line(out["block"], "Собеседнику сейчас нужно")
-    assert "тихо и тепло" in _line(out["block"], "Форма")
+    assert "Форма:" not in out["block"]
 
 
 def test_unusable_llm_answer_falls_back_to_neutral() -> None:

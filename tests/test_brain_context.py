@@ -136,7 +136,8 @@ def test_first_neutral_message_has_no_deep_state(blocks: dict[str, str]) -> None
     """При нулевых отклонениях мод модель не должна получать «активные глубокие режимы»."""
     assert _line(blocks["neutral"], "Глубже") == ""
     assert _line(blocks["neutral"], "Фон") == ""
-    assert "можно развёрнуто" in _line(blocks["neutral"], "Форма")
+    # форму ответа задаёт настроение, а не строка «Форма»
+    assert "Форма:" not in blocks["neutral"]
 
 
 def test_warm_message_reads_as_trust_not_as_distance(blocks: dict[str, str]) -> None:
@@ -148,16 +149,17 @@ def test_warm_message_reads_as_trust_not_as_distance(blocks: dict[str, str]) -> 
     assert "в хорошем настроении" in _line(blocks["warmth"], "Сейчас")
 
 
-def test_frustration_makes_reply_restrained(blocks: dict[str, str]) -> None:
+def test_frustration_shows_distance_in_mood(blocks: dict[str, str]) -> None:
+    """Сдержанность приходит из настроения («держит дистанцию», «осадок»), без строки «Форма»."""
     assert "задета" in _line(blocks["frustration"], "Сейчас")
     assert "держит дистанцию" in _line(blocks["frustration"], "Глубже")
-    assert "сдержаннее и короче обычного" in _line(blocks["frustration"], "Форма")
+    assert "Форма:" not in blocks["frustration"]
     assert "напряжённый момент случился только что" in _line(blocks["frustration"], "Фон")
 
 
 def test_three_frustrations_show_strong_irritation(blocks: dict[str, str]) -> None:
     assert "сильно раздражена" in _line(blocks["three_frustrations"], "Сейчас")
-    assert "без инициативы во флирте" in _line(blocks["three_frustrations"], "Форма")
+    assert "Форма:" not in blocks["three_frustrations"]
 
 
 def test_return_after_two_days_keeps_distance_without_reproach(blocks: dict[str, str]) -> None:
@@ -165,14 +167,14 @@ def test_return_after_two_days_keeps_distance_without_reproach(blocks: dict[str,
     assert "соскучилась" in _line(block, "Сейчас")
     assert "доверие просело" in _line(block, "Глубже")
     assert _line(block, "Фон") == "- Фон: 2 дн. назад в разговоре был напряжённый момент, осадок ещё не ушёл"
-    form = _line(block, "Форма")
-    assert "сдержаннее и короче обычного" in form
-    assert "первой не напоминает" in form
+    # сдержанность несёт настроение (строки выше), строки «Форма» больше нет
+    assert "Форма:" not in block
     assert "не упрекай" in block
 
 
-def test_night_makes_reply_short_and_sleepy(blocks: dict[str, str]) -> None:
-    assert _line(blocks["night"], "Форма") == "- Форма: у неё ночь (02:00) — сонная, пишет тихо и коротко (1–3 предложения)"
+def test_night_is_visible_in_mood_without_form_line(blocks: dict[str, str]) -> None:
+    assert _line(blocks["night"], "Её время") == "- Её время: 02:00, ночь"
+    assert "Форма:" not in blocks["night"]
 
 
 def test_block_carries_her_local_time_of_day(blocks: dict[str, str]) -> None:
@@ -180,33 +182,19 @@ def test_block_carries_her_local_time_of_day(blocks: dict[str, str]) -> None:
     assert _line(blocks["night"], "Её время") == "- Её время: 02:00, ночь"
 
 
-def _form(need: str, **fast: object) -> str:
-    res = {"fast_state": dict(fast), "response_pacing": {"verbosity_hint": "expansive"}, "dominant_modes": fast.pop("modes", [])}
-    return _line(format_brain_context(res, None, counterpart_need=need), "Форма")
-
-
-def test_users_need_shapes_the_form_line() -> None:
-    assert "можно развёрнуто" in _form("talk")
-    assert "можно развёрнуто" in _form("")
-    assert _form("support").startswith("- Форма: бережно и коротко (2–4 предложения)")
-    assert "без игривости" in _form("support")
-    assert "оставляя место ему" in _form("listen")
-    assert "по делу и конкретно" in _form("advice")
-    assert "тихо и тепло" in _form("closeness")
-    # игра не укорачивает ответ, а добавляет тон
-    assert _form("play") == "- Форма: можно развёрнуто, до 1–2 абзацев, если реплика собеседника этого стоит; с искрой — уместны подначка и флирт"
-
-
-def test_need_combines_with_night_and_distance() -> None:
-    night = _form("support", is_night=True, updated_at="2026-12-02T01:00:00+00:00", timezone="Europe/Stockholm")
-    assert night.startswith("- Форма: бережно и коротко") and night.endswith("у неё ночь (02:00) — пишет тише")
-
-    distant = [{"name": "withdrawal_147", "deviation": 0.14}]
-    with_support = _form("support", modes=distant)
-    assert "сдержаннее и короче обычного" in with_support
-    assert with_support.endswith("на его состояние при этом откликается по-человечески, без холода")
-    # игра не отменяет дистанцию после резкости
-    assert "с искрой" not in _form("play", modes=distant)
+def test_users_need_is_context_not_a_form_directive() -> None:
+    """Потребность собеседника попадает в блок как контекст для настроения, без строки «Форма»."""
+    res = {"fast_state": {}, "response_pacing": {"verbosity_hint": "expansive"}, "dominant_modes": []}
+    for need, label in (
+        ("support", "поддержка"),
+        ("listen", "выговориться"),
+        ("advice", "совет"),
+        ("closeness", "близость и тепло"),
+        ("play", "игра и флирт"),
+    ):
+        block = format_brain_context(res, None, counterpart_need=need)
+        assert _line(block, "Собеседнику сейчас нужно") == f"- Собеседнику сейчас нужно: {label}"
+        assert "Форма:" not in block
 
 
 def test_block_recalls_her_earlier_thoughts_but_not_the_current_one() -> None:
