@@ -2,6 +2,15 @@
 
 Отдельный коммерческий Telegram-бот в режиме мягкого SFW-флирта (18+) поверх [`kristina-brain-core`](https://github.com/donjonson-hash/kristina-brain-core) (`v1.5.2`) с биллингом через Lava.top (Web-to-Bot deep link `/start sub_<token>`).
 
+## Мозг: встроенный движок или облако BrainEngine
+
+`COMPANION_BRAIN_BACKEND` выбирает, где живёт мозг Кристины (ADR-0005):
+
+- `local` (по умолчанию) — встроенный `kristina-brain-core`, состояние в `COMPANION_BRAIN_DB`.
+- `cloud` — облако BrainEngine через SDK `brainengine-sdk` (`BRAINENGINE_URL`, по умолчанию `http://127.0.0.1:8080`, и ключ тенанта в `BRAINENGINE_API_KEY`). Бот сам оценивает реплику своим аппрайзером и отправляет оценку целиком; характер Кристины записывается при старте как персонаж `__default__` тенанта. Тексты и истории людей из её жизни — контент бота: они в `COMPANION_LIFE_DB`.
+
+Весь доступ к мозгу — через `brain_backend.py` (`LocalBrain`, `CloudBrain`); модули бота не обращаются к внутренностям движка. Если облако не отвечает, бот отвечает без блока состояния и пишет ошибку в лог.
+
 ## Быстрый старт
 
 ```bash

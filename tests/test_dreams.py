@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 pytest.importorskip("kristina_brain")
 
 from kristina_brain import AI_COMPANION_PACK, AsyncSQLiteStateStore, BrainEngine  # noqa: E402
+from brain_backend import LocalBrain  # noqa: E402
 from kristina_brain.appraisal import Appraisal  # noqa: E402
 from kristina_brain.clock import FixedClock  # noqa: E402
 from kristina_brain.modes import DEFAULT_MODE_DEFINITIONS  # noqa: E402
@@ -44,6 +45,7 @@ class Session:
         self.clock = FixedClock(start, default_tz="Europe/Stockholm")
         store = AsyncSQLiteStateStore(str(self.tmp / "brain.db"))
         self.engine = BrainEngine(store, llm=None, profile=AI_COMPANION_PACK, clock=self.clock)
+        self.brain = LocalBrain(self.engine)
         self._n = 0
 
     async def __aenter__(self) -> "Session":
@@ -118,7 +120,7 @@ def test_real_consolidation_report_becomes_material() -> None:
             s.clock.advance(hours=20)
             report = await s.engine.run_sleep_consolidation(SCOPE)
             assert report["dream_seed"] is not None
-            lines = dream_material_lines(report, await mode_deviations(s.engine, SCOPE))
+            lines = dream_material_lines(report, await mode_deviations(s.brain, SCOPE))
             assert any(line.startswith("Настроение и образы") for line in lines)
             assert any("Коломбо" in line and "домик у океана" in line for line in lines)
             assert "перрон" not in " ".join(lines)  # после тепла «раны» ниже нормы — образов потери нет
@@ -183,7 +185,7 @@ def test_calm_morning_is_not_silence() -> None:
         async with Session(MORNING) as s:
             await s.say("neutral")
             s.clock.advance(hours=1)
-            assert await silence_reason(s.engine, SCOPE) == ""
+            assert await silence_reason(s.brain, SCOPE) == ""
 
     asyncio.run(run())
 
@@ -192,7 +194,7 @@ def test_after_a_quarrel_she_wants_space() -> None:
     async def run() -> None:
         async with Session(MORNING) as s:
             await s.quarrel()
-            assert await silence_reason(s.engine, SCOPE) == "wants_space"
+            assert await silence_reason(s.brain, SCOPE) == "wants_space"
 
     asyncio.run(run())
 
@@ -211,7 +213,7 @@ def test_cooldown_does_not_hide_her_need_for_space() -> None:
             await s.quarrel()
             masked = await s.engine.heartbeat_tick(SCOPE, commit_proactive_send=False)
             assert masked["effective_decision"]["reason"] == "cooldown"
-            assert await silence_reason(s.engine, SCOPE) == "wants_space"
+            assert await silence_reason(s.brain, SCOPE) == "wants_space"
 
     asyncio.run(run())
 
@@ -220,10 +222,10 @@ def test_night_on_either_side_is_silence() -> None:
     async def run() -> None:
         async with Session(NIGHT) as s:  # ночь у Кристины
             await s.say("neutral")
-            assert await silence_reason(s.engine, SCOPE) == "quiet_hours"
+            assert await silence_reason(s.brain, SCOPE) == "quiet_hours"
         async with Session(MORNING) as s:  # у неё 08:00, у собеседника в Нью-Йорке 02:00
             await s.say("warmth", detected_location="Нью-Йорк", detected_timezone="America/New_York")
-            assert await silence_reason(s.engine, SCOPE) == "counterparty_quiet_hours"
+            assert await silence_reason(s.brain, SCOPE) == "counterparty_quiet_hours"
 
     asyncio.run(run())
 
@@ -234,9 +236,9 @@ def test_requested_pause_is_silence() -> None:
             await s.say("neutral")
             await s.engine.record_assistant_reply(scope_id=SCOPE, reply_id="r1", reply_text="Хорошо, не тревожу.",
                                                   pause_hours=6)
-            assert await silence_reason(s.engine, SCOPE) == "user_requested_space"
+            assert await silence_reason(s.brain, SCOPE) == "user_requested_space"
             s.clock.advance(hours=7)
-            assert await silence_reason(s.engine, SCOPE) == ""
+            assert await silence_reason(s.brain, SCOPE) == ""
 
     asyncio.run(run())
 
@@ -321,7 +323,7 @@ def _dream_setup(s: Session, monkeypatch: pytest.MonkeyPatch, pro: bool = True) 
         dream_store=dream_diary.DreamDiaryStore(str(s.tmp / "dreams.db")),
         entitlement_store=SimpleNamespace(is_age_verified=lambda uid: True, is_pro=lambda uid: pro, admin_ids=set()),
         history_store=history,
-        get_brain_engine=lambda: s.engine,
+        get_brain_engine=lambda: s.brain,
         call_llm=call_llm,
         base_system_prompt="ПЕРСОНА",
         landing_url="https://example.test",

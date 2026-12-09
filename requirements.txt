@@ -6,4 +6,6 @@ aiosqlite>=0.20.0
 fastapi>=0.115.0
 uvicorn>=0.30.0
 edge-tts>=6.1.12
-kristina-brain-core @ git+https://github.com/donjonson-hash/kristina-brain-core.git@v1.9.0
+kristina-brain-core @ git+https://github.com/donjonson-hash/kristina-brain-core.git@v1.11.1
+# Клиент облака BrainEngine для COMPANION_BRAIN_BACKEND=cloud (ADR-0005)
+brainengine-sdk>=0.6.1,<0.7

@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 pytest.importorskip("kristina_brain")
 
 from kristina_brain import AI_COMPANION_PACK, AsyncSQLiteStateStore, BrainEngine  # noqa: E402
+from brain_backend import LocalBrain  # noqa: E402
 from kristina_brain.clock import FixedClock  # noqa: E402
 from kristina_brain.emotions import FAST_STATE_KEYS  # noqa: E402
 from kristina_brain.modes import DEFAULT_MODE_DEFINITIONS  # noqa: E402
@@ -85,8 +86,8 @@ async def _turn(reply: Any, text: str = "реплика собеседника")
         engine.appraiser = CompanionAppraiser(llm, profile=engine.profile, clock=engine.clock)
         await engine.start()
         try:
-            baseline = axis_baseline(engine)
-            state_lines = describe_state(await snapshot_for_prompt(engine, SCOPE), baseline)
+            baseline = axis_baseline(LocalBrain(engine))
+            state_lines = describe_state(await snapshot_for_prompt(LocalBrain(engine), SCOPE), baseline)
             with appraisal_turn(state_lines) as turn:
                 res = await engine.ingest_message(scope_id=SCOPE, event_id="m1", user_input=text)
             counterpart = turn.counterpart

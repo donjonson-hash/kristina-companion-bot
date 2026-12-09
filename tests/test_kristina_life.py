@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 pytest.importorskip("kristina_brain")
 
 from kristina_brain import AI_COMPANION_PACK, AsyncSQLiteStateStore, BrainEngine  # noqa: E402
+from brain_backend import LocalBrain  # noqa: E402
 from kristina_brain.appraisal import Appraisal  # noqa: E402
 from kristina_brain.clock import FixedClock  # noqa: E402
 
@@ -68,6 +69,7 @@ class Session:
         self.clock = FixedClock(DAY, default_tz="Europe/Stockholm")
         store = AsyncSQLiteStateStore(str(Path(self._tmp.name) / "brain.db"))
         self.engine = BrainEngine(store, llm=None, profile=AI_COMPANION_PACK, clock=self.clock)
+        self.brain = LocalBrain(self.engine)
 
     async def __aenter__(self) -> "Session":
         await self.engine.start()
@@ -96,10 +98,10 @@ def test_life_block_combines_biography_and_current_draft() -> None:
 def test_seed_draft_is_created_once_in_the_shared_scope() -> None:
     async def run() -> None:
         async with Session() as s:
-            assert await current_draft_line(s.engine) == ""
-            assert await ensure_seed_draft(s.engine) is True
-            assert await ensure_seed_draft(s.engine) is False
-            line = await current_draft_line(s.engine)
+            assert await current_draft_line(s.brain) == ""
+            assert await ensure_seed_draft(s.brain) is True
+            assert await ensure_seed_draft(s.brain) is False
+            line = await current_draft_line(s.brain)
             assert SEED_DRAFT["title"] in line and SEED_DRAFT["status_note"] in line
             assert len(await s.engine.get_artifacts(LIFE_SCOPE, limit=5)) == 1
             # в скоупе собеседника черновика нет: он общий
@@ -114,24 +116,24 @@ def test_draft_advances_once_a_day_and_survives_a_bad_answer() -> None:
             same_text = {"title": SEED_DRAFT["title"], "excerpt": "Паром уходит ровно в семь, даже если ты ещё бежишь.",
                          "status_note": "черновик — переписала начало"}
             llm = _llm(same_text)
-            day = await advance_draft(s.engine, llm, "- Тебе 25.")
+            day = await advance_draft(s.brain, llm, "- Тебе 25.")
             assert day == {"title": SEED_DRAFT["title"], "status_note": "черновик — переписала начало",
                            "outcome": "progress", "feeling": "", "people": None}  # без outcome — обычный рабочий день
-            assert "переписала начало" in await current_draft_line(s.engine)
+            assert "переписала начало" in await current_draft_line(s.brain)
             assert len(await s.engine.get_artifacts(LIFE_SCOPE, limit=5)) == 1  # тот же текст обновлён
             assert SEED_DRAFT["title"] in llm.calls[0][1]["content"]
             assert "- Тебе 25." in llm.calls[0][0]["content"]
 
             s.clock.advance(hours=24)
-            assert await advance_draft(s.engine, _llm("я не JSON"), "") is None
-            assert "переписала начало" in await current_draft_line(s.engine)  # текст остался прежним
+            assert await advance_draft(s.brain, _llm("я не JSON"), "") is None
+            assert "переписала начало" in await current_draft_line(s.brain)  # текст остался прежним
 
             s.clock.advance(hours=24)
             new_text = {"title": "Город, где рано темнеет", "excerpt": "В три часа дня здесь уже зажигают окна.",
                         "status_note": "только начала", "outcome": "progress", "feeling": "Новое всегда пугает."}
-            day = await advance_draft(s.engine, _llm(new_text), "")
+            day = await advance_draft(s.brain, _llm(new_text), "")
             assert day is not None and day["feeling"] == "Новое всегда пугает."
-            assert "Город, где рано темнеет" in await current_draft_line(s.engine)
+            assert "Город, где рано темнеет" in await current_draft_line(s.brain)
             assert len(await s.engine.get_artifacts(LIFE_SCOPE, limit=5)) == 2  # прежний текст сохранён
 
     asyncio.run(run())
@@ -164,7 +166,7 @@ def test_kristina_thinks_over_a_topic_between_conversations() -> None:
             s.clock.advance(minutes=30)  # следующий проход фонового цикла
             recent = [{"role": "user", "content": "хочу весной на Фарерские острова"}]
             llm = _llm({"summary": "Вспомнила паром до Торсхавна и подумала, что туда надо ехать вне сезона."})
-            thought = await think_over_intention(s.engine, SCOPE, llm, "- Тебе 25.", recent)
+            thought = await think_over_intention(s.brain, SCOPE, llm, "- Тебе 25.", recent)
             assert thought.startswith("Вспомнила паром")
             assert "Фарерские острова" in llm.calls[0][1]["content"]
             assert "Собеседник: хочу весной" in llm.calls[0][1]["content"]
@@ -178,7 +180,7 @@ def test_kristina_thinks_over_a_topic_between_conversations() -> None:
             assert "- Между разговорами она думала о теме «Фарерские острова»" in block
 
             # второй раз обдумывать нечего
-            assert await think_over_intention(s.engine, SCOPE, llm, "", recent) == ""
+            assert await think_over_intention(s.brain, SCOPE, llm, "", recent) == ""
             assert len(llm.calls) == 1
 
             # через сутки мысль уже не свежая и в промпт не идёт
@@ -192,7 +194,7 @@ def test_failed_thinking_closes_the_intention_and_frees_the_slot() -> None:
         async with Session() as s:
             await s.engine.ingest_message(scope_id=SCOPE, event_id="m1", user_input="тема один",
                                           explicit_appraisal=_open_topic("тема один"))
-            assert await think_over_intention(s.engine, SCOPE, _llm(RuntimeError("LLM упал")), "", []) == ""
+            assert await think_over_intention(s.brain, SCOPE, _llm(RuntimeError("LLM упал")), "", []) == ""
             latest = (await s.engine.intentions.list_for_scope(SCOPE, limit=1))[0]
             assert latest.status == "failed"
             assert intention_line([latest], s.clock.now_utc()) == ""
@@ -252,7 +254,7 @@ async def _felt(outcome: str) -> tuple[dict[str, float], dict[str, float], dict[
                                                                    interest_action="keep", topic="t", reflection=""))
         before = dict((await s.engine.emotions.get_emotional_state(SCOPE))["state"])
         modes_before = {m.name: m.deviation for m in (await s.engine.modes.snapshot(SCOPE)).values()}
-        assert await feel_draft_day(s.engine, SCOPE, {"outcome": outcome, "feeling": "так себе день"}) is True
+        assert await feel_draft_day(s.brain, SCOPE, {"outcome": outcome, "feeling": "так себе день"}) is True
         fast = await s.engine.emotions.get_emotional_state(SCOPE)
         modes_after = {m.name: m.deviation for m in (await s.engine.modes.snapshot(SCOPE)).values()}
         delta = {k: round(modes_after[k] - modes_before[k], 3) for k in modes_after}
@@ -283,10 +285,10 @@ def test_stuck_day_changes_hints_but_not_the_form_of_the_reply() -> None:
             await s.engine.ingest_message(scope_id=SCOPE, event_id="m1", user_input="привет",
                                           explicit_appraisal=Appraisal(reaction="neutral", intensity=0.3, source_quote="",
                                                                        interest_action="keep", topic="t", reflection=""))
-            await feel_draft_day(s.engine, SCOPE, {"outcome": "stuck", "feeling": "Не идёт."})
-            snap = await snapshot_for_prompt(s.engine, SCOPE)
+            await feel_draft_day(s.brain, SCOPE, {"outcome": "stuck", "feeling": "Не идёт."})
+            snap = await snapshot_for_prompt(s.brain, SCOPE)
             snap["response_pacing"] = {"verbosity_hint": "balanced"}
-            return format_brain_context(snap, None, baseline=axis_baseline(s.engine))
+            return format_brain_context(snap, None, baseline=axis_baseline(s.brain))
 
     block = asyncio.run(run())
     assert "недовольна собой" in block
@@ -296,8 +298,8 @@ def test_stuck_day_changes_hints_but_not_the_form_of_the_reply() -> None:
 def test_unknown_outcome_changes_nothing() -> None:
     async def run() -> None:
         async with Session() as s:
-            assert await feel_draft_day(s.engine, SCOPE, {"outcome": "?"}) is False
-            assert await feel_draft_day(s.engine, SCOPE, None) is False
+            assert await feel_draft_day(s.brain, SCOPE, {"outcome": "?"}) is False
+            assert await feel_draft_day(s.brain, SCOPE, None) is False
 
     asyncio.run(run())
 
@@ -351,16 +353,16 @@ def test_advance_draft_stores_the_story_and_continues_it_next_day() -> None:
             text, names = load_people(PEOPLE_FILE)
             day1 = {"title": "Паромы", "excerpt": "Отрывок.", "status_note": "черновик", "outcome": "progress",
                     "people": {"who": "Ингрид", "what": "Решила переехать в Гётеборг.", "tone": "neutral"}}
-            result = await advance_draft(s.engine, _llm(day1), "", text, names)
+            result = await advance_draft(s.brain, _llm(day1), "", text, names)
             assert result["people"] == {"who": "Ингрид", "what": "Решила переехать в Гётеборг.", "tone": "neutral"}
             s.clock.advance(hours=24)
             llm = _llm({**day1, "people": {"who": "Ингрид", "what": "Передумала, остаётся.", "tone": "good"}})
-            await advance_draft(s.engine, llm, "", text, names)
+            await advance_draft(s.brain, llm, "", text, names)
             assert "Решила переехать в Гётеборг." in llm.calls[0][1]["content"]  # вчерашняя история передана
-            stories = await recent_people_stories(s.engine)
+            stories = await recent_people_stories(s.brain)
             assert [st["what"] for st in stories] == ["Передумала, остаётся.", "Решила переехать в Гётеборг."]
             s.clock.advance(hours=24)
-            quiet = await advance_draft(s.engine, _llm({**day1, "people": None}), "", text, names)
+            quiet = await advance_draft(s.brain, _llm({**day1, "people": None}), "", text, names)
             assert quiet["people"] is None
             assert len(await s.engine.get_artifacts(PEOPLE_SCOPE, limit=10)) == 2  # тихий день ничего не пишет
 
@@ -388,7 +390,7 @@ def test_good_and_bad_news_change_only_her_fast_state() -> None:
             before = dict((await s.engine.emotions.get_emotional_state(SCOPE))["state"])
             modes_before = {m.name: m.deviation for m in (await s.engine.modes.snapshot(SCOPE)).values()}
             story = {"who": "Ингрид", "what": "Попала в больницу, но всё обошлось.", "tone": tone}
-            assert await feel_draft_day(s.engine, SCOPE, {"outcome": "none", "people": story}) is True
+            assert await feel_draft_day(s.brain, SCOPE, {"outcome": "none", "people": story}) is True
             fast = await s.engine.emotions.get_emotional_state(SCOPE)
             modes_after = {m.name: m.deviation for m in (await s.engine.modes.snapshot(SCOPE)).values()}
             return before, dict(fast["state"]), {"modes": {k: modes_after[k] - modes_before[k] for k in modes_after},
@@ -403,6 +405,6 @@ def test_good_and_bad_news_change_only_her_fast_state() -> None:
 
     async def neutral() -> bool:
         async with Session() as s:
-            return await feel_draft_day(s.engine, SCOPE, {"outcome": "none", "people": {"who": "Юсеф", "what": "Новый сорт кофе.", "tone": "neutral"}})
+            return await feel_draft_day(s.brain, SCOPE, {"outcome": "none", "people": {"who": "Юсеф", "what": "Новый сорт кофе.", "tone": "neutral"}})
 
     assert asyncio.run(neutral()) is False  # нейтральная новость состояние не меняет

@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 pytest.importorskip("kristina_brain")
 
 from kristina_brain import AI_COMPANION_PACK, AsyncSQLiteStateStore, BrainEngine  # noqa: E402
+from brain_backend import LocalBrain  # noqa: E402
 from kristina_brain.appraisal import Appraisal  # noqa: E402
 from kristina_brain.clock import FixedClock  # noqa: E402
 from kristina_brain.emotions import FAST_STATE_KEYS  # noqa: E402
@@ -56,6 +57,7 @@ class Session:
         self.clock = FixedClock(start, default_tz="Europe/Stockholm")
         store = AsyncSQLiteStateStore(str(Path(self._tmp.name) / "brain.db"))
         self.engine = BrainEngine(store, llm=None, profile=AI_COMPANION_PACK, clock=self.clock)
+        self.brain = LocalBrain(self.engine)
         self._n = 0
 
     async def __aenter__(self) -> "Session":
@@ -76,7 +78,7 @@ class Session:
             explicit_appraisal=_appraisal(reaction, intensity),
         )
         world = await self.engine.get_world_context(SCOPE)
-        return format_brain_context(res, world, baseline=axis_baseline(self.engine))
+        return format_brain_context(res, world, baseline=axis_baseline(self.brain))
 
 
 async def _single(reaction: str, start: datetime = DAY) -> str:
@@ -253,23 +255,23 @@ def test_proactive_slot_is_claimed_once_and_respects_silence() -> None:
             s.clock.advance(minutes=30)
 
             # ядро уже хочет написать, но собеседник молчит меньше минимума — слот не трогаем
-            early = await claim_proactive_slot(s.engine, SCOPE, silence_hours=0.5, min_silence_hours=3.0)
+            early = await claim_proactive_slot(s.brain, SCOPE, silence_hours=0.5, min_silence_hours=3.0)
             assert early is None
             assert (await s.engine.store.get_proactive_schedule(SCOPE)).proactive_count_24h == 0
 
             # собеседник никогда не писал (silence_hours=None) — тоже не пишем
-            assert await claim_proactive_slot(s.engine, SCOPE, silence_hours=None, min_silence_hours=3.0) is None
+            assert await claim_proactive_slot(s.brain, SCOPE, silence_hours=None, min_silence_hours=3.0) is None
 
             s.clock.advance(hours=3)
-            tick = await claim_proactive_slot(s.engine, SCOPE, silence_hours=3.5, min_silence_hours=3.0)
+            tick = await claim_proactive_slot(s.brain, SCOPE, silence_hours=3.5, min_silence_hours=3.0)
             assert tick is not None and tick_wants_send(tick)
             schedule = await s.engine.store.get_proactive_schedule(SCOPE)
             assert schedule.proactive_count_24h == 1
             assert schedule.last_proactive_at is not None
 
             # снимок для промпта проактива не пустой и без технических имён
-            snapshot = await snapshot_for_prompt(s.engine, SCOPE)
-            block = format_brain_context(snapshot, None, baseline=axis_baseline(s.engine))
+            snapshot = await snapshot_for_prompt(s.brain, SCOPE)
+            block = format_brain_context(snapshot, None, baseline=axis_baseline(s.brain))
             assert _line(block, "Сейчас")
             assert not any(name in block for name in DEFAULT_MODE_DEFINITIONS)
 
@@ -280,7 +282,7 @@ def test_proactive_slot_is_claimed_once_and_respects_silence() -> None:
 
             # пока собеседник не ответил, второй раз ядро писать не даёт
             s.clock.advance(hours=5)
-            again = await claim_proactive_slot(s.engine, SCOPE, silence_hours=8.5, min_silence_hours=3.0)
+            again = await claim_proactive_slot(s.brain, SCOPE, silence_hours=8.5, min_silence_hours=3.0)
             assert again is None
             assert (await s.engine.store.get_proactive_schedule(SCOPE)).proactive_count_24h == 1
 

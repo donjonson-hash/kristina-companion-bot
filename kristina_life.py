@@ -290,7 +290,7 @@ async def advance_draft(
     )
     story = update["people"]
     if story is not None:
-        day = engine.clock.now_utc().date().isoformat()
+        day = engine.now().date().isoformat()
         await engine.save_artifact(
             scope_id=PEOPLE_SCOPE,
             artifact_id=f"people-{day}",
@@ -360,10 +360,6 @@ def people_day_line(story: Mapping[str, Any] | None) -> str:
     return f"Новость от близких — {who}: «{what}» (это её жизнь, не собеседника; может рассказать к слову, если к месту)"
 
 
-def _clamp01(value: float) -> float:
-    return max(0.0, min(1.0, round(float(value), 5)))
-
-
 async def feel_draft_day(engine: Any, scope_id: str, draft_day: Mapping[str, Any] | None) -> bool:
     """Применяет исход дня с текстом к состоянию Кристины в разговоре с собеседником scope_id.
 
@@ -384,33 +380,15 @@ async def feel_draft_day(engine: Any, scope_id: str, draft_day: Mapping[str, Any
     phrase = _OUTCOME_PHRASES[outcome]
     reflection = f"Про свой текст: {feeling}" if feeling else f"Про свой текст: {phrase}"
 
-    # hours_since_contact=0: это не пауза в разговоре, одиночество от события не растёт.
-    await engine.emotions.evolve(
+    # Событие её собственной жизни: эмоции и моды творчества, без реплики собеседника
+    # (ядро не считает его паузой в разговоре, одиночество от него не растёт).
+    await engine.experience(
         scope_id,
-        context={"hours_since_contact": 0.0},
-        reaction=name,
+        name,
         intensity=intensity,
         reflection=reflection,
+        mode_deltas=OUTCOME_MODE_DELTAS[outcome],
     )
-
-    snapshot = await engine.modes.relax_to_baseline(scope_id)
-    rows = []
-    for mode, delta in OUTCOME_MODE_DELTAS[outcome].items():
-        state = snapshot.get(mode)
-        if state is None:
-            continue
-        rows.append(
-            {
-                "name": mode,
-                "baseline": state.baseline,
-                "amplitude": _clamp01(state.amplitude + delta),
-                "phase": state.phase,
-                "half_life_hours": state.half_life_hours,
-                "updated_at": state.updated_at.isoformat(),
-            }
-        )
-    if rows:
-        await engine.store.upsert_modes_atomic(scope_id, rows)
     return True
 
 
@@ -424,13 +402,7 @@ async def _feel_people_story(engine: Any, scope_id: str, story: Any) -> bool:
     name, intensity = reaction
     who = one_line(story.get("who"), 40)
     what = one_line(story.get("what"), 160)
-    await engine.emotions.evolve(
-        scope_id,
-        context={"hours_since_contact": 0.0},
-        reaction=name,
-        intensity=intensity,
-        reflection=f"{who} — {what}",
-    )
+    await engine.experience(scope_id, name, intensity=intensity, reflection=f"{who} — {what}")
     return True
 
 
@@ -483,7 +455,7 @@ async def think_over_intention(
     Возвращает её мысль или '' (нет намерения либо модель не ответила). Намерение в любом
     случае закрывается, чтобы не блокировать следующее: ядро держит одно активное на собеседника.
     """
-    intention = await engine.intentions.claim_next_planned(scope_id)
+    intention = await engine.claim_intention(scope_id)
     if intention is None:
         return ""
     summary = ""
@@ -493,10 +465,10 @@ async def think_over_intention(
     except Exception:  # noqa: BLE001 — сбой LLM закрывает намерение как неудачное
         logger.exception("Thinking over intention failed for scope=%s", scope_id)
     if summary:
-        await engine.intentions.complete(intention.intention_id, result={"summary": summary})
+        await engine.complete_intention(scope_id, intention.intention_id, result={"summary": summary})
     else:
-        await engine.intentions.complete(
-            intention.intention_id, result={}, status="failed", reason="no_thought"
+        await engine.complete_intention(
+            scope_id, intention.intention_id, result={}, status="failed", reason="no_thought"
         )
     return summary
 
