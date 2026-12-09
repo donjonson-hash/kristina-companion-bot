@@ -173,7 +173,7 @@ def test_kristina_thinks_over_a_topic_between_conversations() -> None:
             line = intention_line(done, s.clock.now_utc())
             assert line.startswith("Между разговорами она думала о теме «Фарерские острова»: Вспомнила паром")
 
-            # мысль попадает в блок состояния перед строкой «Форма»
+            # мысль попадает в блок состояния
             block = format_brain_context({"fast_state": {}}, None, extra_lines=(line, ""))
             assert "- Между разговорами она думала о теме «Фарерские острова»" in block
 

@@ -111,4 +111,4 @@ def test_failed_delivery_does_not_block_the_next_reply() -> None:
 def test_persona_prompt_no_longer_fixes_reply_length() -> None:
     assert "4–7 предложений" not in SFW_FLIRT_SYSTEM_PROMPT
     assert "Отвечай развёрнуто" not in SFW_FLIRT_SYSTEM_PROMPT
-    assert "строкой «Форма»" in SFW_FLIRT_SYSTEM_PROMPT
+    assert "форму, длину и сдержанность ответа задаёт её настроение" in SFW_FLIRT_SYSTEM_PROMPT

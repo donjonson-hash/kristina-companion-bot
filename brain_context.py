@@ -83,12 +83,6 @@ _REACTION_PHRASES = {
     "neutral": "реплика ровная, сильного отклика нет",
 }
 
-_VERBOSITY_FORMS = {
-    "concise": "коротко — 1–2 фразы, без развёрнутых сцен",
-    "balanced": "средне — 2–4 предложения",
-    "expansive": "можно развёрнуто, до 1–2 абзацев, если реплика собеседника этого стоит",
-}
-
 # Что собеседнику нужно от разговора (user_need из companion_appraisal).
 _NEED_LABELS = {
     "support": "поддержка",
@@ -97,21 +91,6 @@ _NEED_LABELS = {
     "play": "игра и флирт",
     "closeness": "близость и тепло",
 }
-
-# Как потребность собеседника меняет форму ответа. «play» не задаёт длину — её оставляет ядро.
-_NEED_FORMS = {
-    "support": (
-        "бережно и коротко (2–4 предложения): сначала отклик на его состояние; "
-        "без советов и без игривости, пока он сам не сменит тон"
-    ),
-    "listen": (
-        "коротко (1–3 предложения), оставляя место ему: отрази услышанное, "
-        "не решай за него и не переводи разговор на себя"
-    ),
-    "advice": "по делу и конкретно, своим голосом; без длинных сцен",
-    "closeness": "тихо и тепло (2–4 предложения), без шуток поверх чувств",
-}
-_PLAY_SUFFIX = "с искрой — уместны подначка и флирт"
 
 _PROACTIVE_NOTES = {
     "ru": {
@@ -127,8 +106,9 @@ _PROACTIVE_NOTES = {
 }
 
 _HEADER = (
-    "[ВНУТРЕННЕЕ СОСТОЯНИЕ КРИСТИНЫ — оно определяет тон, длину и степень открытости ответа. "
-    "Длину и сдержанность ответа задаёт строка «Форма». Не называй состояние вслух, не упоминай "
+    "[ВНУТРЕННЕЕ СОСТОЯНИЕ КРИСТИНЫ — форму, тон, длину и степень открытости ответа задаёт "
+    "её настроение, описанное здесь: настроение важнее любых общих правил о длине. "
+    "Не называй состояние вслух, не упоминай "
     "числа, шкалы и технические термины, не предъявляй своё состояние собеседнику и не упрекай "
     "его за паузы, молчание или резкость]"
 )
@@ -307,36 +287,6 @@ def _time_line(fast: Mapping[str, Any]) -> str:
     return f"Её время: {clock}, {part}"
 
 
-def _form_line(fast: Mapping[str, Any], pacing: Any, distance: bool, need: str = "") -> str:
-    """Форма ответа. Приоритет: дистанция → потребность собеседника → ночь → длина от ядра."""
-    is_night = bool(fast.get("is_night"))
-    clock = _local_time(fast)
-    night_when = f" ({clock})" if clock else ""
-
-    if distance:
-        form = (
-            "Форма: сдержаннее и короче обычного (1–3 предложения); без инициативы во флирте, "
-            "пока собеседник сам не потеплеет; о напряжённом моменте первой не напоминает"
-        )
-        if need in ("support", "listen"):
-            form += "; на его состояние при этом откликается по-человечески, без холода"
-        return form
-
-    need_form = _NEED_FORMS.get(need)
-    if need_form:
-        night = f"; у неё ночь{night_when} — пишет тише" if is_night else ""
-        return f"Форма: {need_form}{night}"
-
-    if is_night:
-        return f"Форма: у неё ночь{night_when} — сонная, пишет тихо и коротко (1–3 предложения)"
-
-    verbosity = pacing.get("verbosity_hint") if isinstance(pacing, Mapping) else None
-    form = _VERBOSITY_FORMS.get(str(verbosity or ""))
-    if need == "play":
-        return f"Форма: {form}; {_PLAY_SUFFIX}" if form else f"Форма: легко, {_PLAY_SUFFIX}"
-    return f"Форма: {form}" if form else ""
-
-
 def _recent_thoughts_line(fast: Mapping[str, Any], current_reflection: str) -> str:
     """Две предыдущие мысли Кристины — о разговорах и о своих делах; её эмоциональная память эпизодов."""
     experiences = fast.get("recent_experiences")
@@ -364,9 +314,9 @@ def _recent_thoughts_line(fast: Mapping[str, Any], current_reflection: str) -> s
 
 
 def _state_lines(
-    ingest_res: Mapping[str, Any], baseline: Mapping[str, float] | None, need: str = ""
-) -> tuple[list[str], str]:
-    """Строки о состоянии Кристины и отдельно строка «Форма» (она нужна только отвечающей модели)."""
+    ingest_res: Mapping[str, Any], baseline: Mapping[str, float] | None
+) -> list[str]:
+    """Строки настроения Кристины — по ним отвечающая модель задаёт и форму ответа."""
     fast = ingest_res.get("fast_state")
     fast_map: Mapping[str, Any] = fast if isinstance(fast, Mapping) else {}
     shifted = _shifted_modes(ingest_res.get("dominant_modes"))
@@ -377,18 +327,17 @@ def _state_lines(
         _background_line(fast_map, distance),
         _time_line(fast_map),
     ]
-    form_line = _form_line(fast_map, ingest_res.get("response_pacing"), distance, need)
-    return [line for line in lines if line], form_line
+    return [line for line in lines if line]
 
 
 def describe_state(snapshot: Mapping[str, Any] | None, baseline: Mapping[str, float] | None = None) -> list[str]:
-    """Состояние Кристины словами (без строки «Форма») — вход для аппрайзера.
+    """Состояние Кристины словами — вход для аппрайзера.
 
     snapshot — результат snapshot_for_prompt или ingest_message.
     """
     if not isinstance(snapshot, Mapping):
         return []
-    return _state_lines(snapshot, baseline)[0]
+    return _state_lines(snapshot, baseline)
 
 
 def format_brain_context(
@@ -407,7 +356,7 @@ def format_brain_context(
     baseline — норма быстрых осей из axis_baseline(); без неё строка «Сейчас» опускается.
     counterpart_affect / counterpart_need — что чувствует собеседник и что ему нужно
     (из companion_appraisal.Counterpart); пустые значения строк не добавляют.
-    Потребность собеседника меняет и строку «Форма».
+    Потребность собеседника входит в блок как контекст для её настроения.
     extra_lines — готовые строки о жизни Кристины между разговорами (например, мысль о теме).
     """
     parts: list[str] = []
@@ -432,15 +381,12 @@ def format_brain_context(
         parts.append(f"Собеседнику сейчас нужно: {need_label}")
 
     if isinstance(ingest_res, Mapping):
-        state_lines, form_line = _state_lines(ingest_res, baseline, need)
-        parts.extend(state_lines)
+        parts.extend(_state_lines(ingest_res, baseline))
         fast = ingest_res.get("fast_state")
         thoughts_line = _recent_thoughts_line(fast if isinstance(fast, Mapping) else {}, reflection)
         if thoughts_line:
             parts.append(thoughts_line)
         parts.extend(line for line in (_clean(x, 320) for x in extra_lines) if line)
-        if form_line:
-            parts.append(form_line)
     else:
         parts.extend(line for line in (_clean(x, 320) for x in extra_lines) if line)
 
