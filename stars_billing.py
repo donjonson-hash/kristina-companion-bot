@@ -29,6 +29,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Coroutine
+from contextlib import AbstractContextManager
+
+from sqlite_util import managed_connection
 
 XTR_CURRENCY = "XTR"
 SUBSCRIPTION_PERIOD_30D = 2_592_000  # 30 * 24 * 60 * 60 seconds
@@ -142,12 +145,10 @@ class StarsLedgerDB:
         self.free_daily_limit = max(1, int(free_daily_limit))
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=10.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
-        return conn
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return managed_connection(
+            self.db_path, timeout=10.0, row_factory=True, pragmas=('journal_mode=WAL', 'foreign_keys=ON')
+        )
 
     def _init_schema(self) -> None:
         with self._connect() as conn:

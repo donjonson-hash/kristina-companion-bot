@@ -73,6 +73,9 @@ import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Mapping
+from contextlib import AbstractContextManager
+
+from sqlite_util import managed_connection
 
 from telegram import Update
 from telegram.constants import ChatAction
@@ -129,11 +132,10 @@ class DreamDiaryStore:
                 """
             )
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return managed_connection(
+            self.db_path, timeout=15.0, row_factory=True, pragmas=('journal_mode=WAL',)
+        )
 
     def save_clip(self, tag: str, file_id: str) -> None:
         clean_tag = re.sub(r"[^a-z0-9_-]", "", tag.strip().lower()) or "default"
@@ -423,7 +425,7 @@ def register_dream_handlers(
 
         # Find users active in chat within the last 72h
         cutoff = (now - timedelta(hours=72)).isoformat()
-        with sqlite3.connect(history_store.db_path, timeout=15.0) as conn:
+        with managed_connection(history_store.db_path, row_factory=False, pragmas=()) as conn:
             rows = conn.execute(
                 "SELECT DISTINCT tg_user_id FROM messages WHERE role = 'user' AND created_at >= ?",
                 (cutoff,),

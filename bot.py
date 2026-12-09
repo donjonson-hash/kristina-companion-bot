@@ -17,6 +17,7 @@ from dataclasses import is_dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from contextlib import AbstractContextManager
 
 import httpx
 from dotenv import load_dotenv
@@ -60,6 +61,7 @@ from long_memory import (
     refresh_memory,
     upcoming_events,
 )
+from sqlite_util import managed_connection
 from reply_pacing import DeliveryQueue, paced_delay_seconds, type_for
 from voice_intonation import build_spoken_text, voice_tag_for
 from kristina_life import (
@@ -174,11 +176,10 @@ class PersistentChatHistory:
                 """
             )
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return managed_connection(
+            self.db_path, timeout=15.0, row_factory=True, pragmas=('journal_mode=WAL',)
+        )
 
     def append(self, tg_user_id: int, role: str, content: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
@@ -1162,6 +1163,28 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     context.application.create_task(_refresh_long_memory(user.id, has_date_cue(transcript)), update=update)
 
 
+ERROR_FALLBACK_RU = "Ой, у меня что-то сбилось — напиши, пожалуйста, ещё раз через минутку?"
+ERROR_FALLBACK_EN = "Oops, something glitched on my side — could you send that again in a minute?"
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log any handler crash and never leave the user without an answer.
+
+    Without this, an exception before the reply (e.g. the quota DB failing to open)
+    was logged as "No error handlers are registered" and the user got silence.
+    """
+    logger.error("Unhandled error while processing update", exc_info=context.error)
+    if not isinstance(update, Update):
+        return
+    msg = update.effective_message
+    if msg is None:
+        return
+    user = update.effective_user
+    lang = detect_user_lang(getattr(user, "language_code", None), getattr(msg, "text", "") or "")
+    with contextlib.suppress(Exception):
+        await msg.reply_text(ERROR_FALLBACK_RU if lang == "ru" else ERROR_FALLBACK_EN)
+
+
 def main() -> None:
     if not TELEGRAM_TOKEN:
         raise RuntimeError("Set COMPANION_TELEGRAM_TOKEN in .env")
@@ -1172,6 +1195,7 @@ def main() -> None:
         .post_shutdown(post_shutdown)
         .build()
     )
+    app.add_error_handler(on_error)
     register_ptb_handlers(app, STARS_SERVICE)
     app.add_handler(CommandHandler("start", start_cmd))
     app.add_handler(CommandHandler("status", status_cmd))

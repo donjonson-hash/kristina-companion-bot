@@ -16,6 +16,9 @@ import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Iterable, Optional
+from contextlib import AbstractContextManager
+
+from sqlite_util import managed_connection
 
 DEFAULT_DB_PATH = os.getenv("KRISTINA_ENTITLEMENTS_DB", str(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "companion_entitlements.db")))
 BOT_USERNAME = os.getenv("COMPANION_BOT_USERNAME", "your_companion_bot").lstrip("@")
@@ -190,12 +193,10 @@ class EntitlementStore:
         self._lock = threading.Lock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        return conn
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return managed_connection(
+            self.db_path, timeout=15.0, row_factory=True, pragmas=('journal_mode=WAL', 'synchronous=NORMAL')
+        )
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:

@@ -19,6 +19,9 @@ import threading
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
+from contextlib import AbstractContextManager
+
+from sqlite_util import managed_connection
 
 logger = logging.getLogger("kristina_companion.daily_marks")
 
@@ -46,10 +49,10 @@ class DailyMarks:
                 """
             )
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return managed_connection(
+            self.db_path, timeout=15.0, row_factory=False, pragmas=('journal_mode=WAL',)
+        )
 
     def done(self, key: str, day: str) -> bool:
         """Выполнялась ли задача key в день day."""
