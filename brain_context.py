@@ -335,6 +335,20 @@ def describe_state(snapshot: Mapping[str, Any] | None, baseline: Mapping[str, fl
     return _state_lines(snapshot, baseline)
 
 
+# Усталость из ядра (ADR-0006): тон ответа, а не глухота. Только для заметной усталости.
+_FATIGUE_LINES = {
+    "tired": "Сил сейчас мало: она устала — отвечает короче и тише, без лишней инициативы, но не холодно",
+    "exhausted": "Она вымотана: коротко и мягко, без новых тем; может честно сказать, что сегодня без сил",
+}
+
+
+def fatigue_line(res: Mapping[str, Any] | None) -> str:
+    """Строка об усталости Кристины для блока состояния или ''."""
+    fatigue = res.get("fatigue") if isinstance(res, Mapping) else None
+    level = fatigue.get("level") if isinstance(fatigue, Mapping) else None
+    return _FATIGUE_LINES.get(str(level or ""), "")
+
+
 def format_brain_context(
     ingest_res: Mapping[str, Any] | None,
     world_ctx: Mapping[str, Any] | None,
@@ -377,6 +391,9 @@ def format_brain_context(
 
     if isinstance(ingest_res, Mapping):
         parts.extend(_state_lines(ingest_res, baseline))
+        tired = fatigue_line(ingest_res)
+        if tired:
+            parts.append(tired)
         fast = ingest_res.get("fast_state")
         thoughts_line = _recent_thoughts_line(fast if isinstance(fast, Mapping) else {}, reflection)
         if thoughts_line:
