@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 pytest.importorskip("kristina_brain")
 
 from kristina_brain import AI_COMPANION_PACK, AsyncSQLiteStateStore, BrainEngine  # noqa: E402
+from brain_backend import LocalBrain  # noqa: E402
 from kristina_brain.appraisal import Appraisal  # noqa: E402
 from kristina_brain.clock import FixedClock  # noqa: E402
 
@@ -55,7 +56,7 @@ async def _mood(turns: list[tuple[str, float]], *, start: datetime = DAY, need: 
                     explicit_appraisal=Appraisal(reaction=reaction, intensity=intensity, source_quote="",
                                                  interest_action="keep", topic="разговор", reflection="мысль"),
                 )
-            return voice_mood(res, axis_baseline(engine), need)
+            return voice_mood(res, axis_baseline(LocalBrain(engine)), need)
         finally:
             await engine.shutdown()
 

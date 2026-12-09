@@ -1,0 +1,381 @@
+"""Мозг Кристины за одним интерфейсом: встроенный движок или облако BrainEngine (ADR-0005).
+
+Бот, её жизнь, сны и проактивность обращаются к мозгу только через методы ниже.
+Две реализации:
+
+- `LocalBrain` — встроенный `kristina_brain.BrainEngine` со своей SQLite (как было).
+- `CloudBrain` — облако BrainEngine через SDK `brainengine` (по умолчанию http://127.0.0.1:8080
+  на том же сервере). Оценку реплики бот делает сам своим аппрайзером и отправляет её целиком;
+  характер Кристины — персонаж `__default__` тенанта. Тексты и истории людей из её жизни — это
+  контент бота, а не мозг: в облачном режиме они лежат в отдельной локальной SQLite.
+
+Выбор — переменная окружения COMPANION_BRAIN_BACKEND=local|cloud (см. `create_brain`).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from typing import Any
+
+from kristina_brain import AsyncSQLiteStateStore, BrainEngine, PersonaProfile
+from kristina_brain.artifacts import CreativeArtifact
+from kristina_brain.characters import profile_to_dict
+from kristina_brain.emotions import AsyncEmotionalCore
+from kristina_brain.intentions import DurableIntention
+
+from companion_appraisal import CompanionAppraiser, Counterpart, appraisal_turn
+
+logger = logging.getLogger("kristina_companion.brain")
+
+DOMINANT_MODES = 3
+DEFAULT_CLOUD_URL = "http://127.0.0.1:8080"
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_dt(raw: Any) -> datetime:
+    if isinstance(raw, datetime):
+        return raw
+    if isinstance(raw, str) and raw:
+        dt = datetime.fromisoformat(raw)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    return _utc_now()
+
+
+def intention_from_dict(scope_id: str, data: Mapping[str, Any]) -> DurableIntention:
+    """Намерение из ответа облака в тот же вид, что отдаёт встроенный движок."""
+    return DurableIntention(
+        intention_id=str(data.get("intention_id") or ""),
+        scope_id=scope_id,
+        source_event_id=str(data.get("source_event_id") or ""),
+        kind=str(data.get("kind") or ""),
+        topic=str(data.get("topic") or ""),
+        status=str(data.get("status") or ""),
+        created_at=_parse_dt(data.get("created_at")),
+        due_at=_parse_dt(data.get("due_at")),
+        updated_at=_parse_dt(data.get("updated_at")),
+        plan=data.get("plan") if isinstance(data.get("plan"), dict) else None,
+        result=data.get("result") if isinstance(data.get("result"), dict) else None,
+        reason=data.get("reason") if isinstance(data.get("reason"), str) else None,
+    )
+
+
+def _short(text: Any, limit: int) -> str | None:
+    """Текст оценки для облака: без пробелов по краям и не длиннее лимита; пустой — None."""
+    cleaned = str(text or "").strip()[:limit].strip()
+    return cleaned or None
+
+
+def _dominant(modes: Sequence[Mapping[str, Any]], limit: int) -> list[dict[str, Any]]:
+    ordered = sorted(modes, key=lambda m: (-abs(float(m.get("deviation", 0.0))), str(m.get("name", ""))))
+    return [{"name": str(m["name"]), "deviation": float(m.get("deviation", 0.0))} for m in ordered[:limit]]
+
+
+class LocalBrain:
+    """Встроенный движок: всё состояние в SQLite бота."""
+
+    kind = "local"
+
+    def __init__(self, engine: BrainEngine) -> None:
+        self.engine = engine
+
+    @property
+    def profile(self) -> PersonaProfile:
+        return self.engine.profile
+
+    async def start(self) -> None:
+        await self.engine.start()
+
+    async def shutdown(self) -> None:
+        await self.engine.shutdown()
+
+    def now(self) -> datetime:
+        return self.engine.clock.now_utc()
+
+    def baseline(self) -> dict[str, float]:
+        return dict(self.engine.emotions._default_baseline_state())
+
+    async def ingest_turn(
+        self,
+        scope_id: str,
+        event_id: str,
+        text: str,
+        *,
+        history: Sequence[Mapping[str, Any]] = (),
+        state_lines: Sequence[str] = (),
+    ) -> tuple[dict[str, Any], Counterpart | None]:
+        with appraisal_turn(state_lines) as turn:
+            res = await self.engine.ingest_message(
+                scope_id=scope_id, event_id=event_id, user_input=text, history=history
+            )
+        return res, turn.counterpart
+
+    async def get_world_context(self, *, scope_id: str) -> dict[str, Any]:
+        return await self.engine.get_world_context(scope_id=scope_id)
+
+    async def snapshot(self, scope_id: str) -> dict[str, Any]:
+        fast = await self.engine.emotions.get_emotional_state(scope_id)
+        dominant = await self.engine.modes.dominant(scope_id, limit=DOMINANT_MODES)
+        return {
+            "fast_state": fast,
+            "dominant_modes": [{"name": m.name, "deviation": m.deviation} for m in dominant],
+        }
+
+    async def mode_deviations(self, scope_id: str) -> dict[str, float]:
+        modes = await self.engine.modes.dominant(scope_id, limit=64)
+        return {m.name: float(m.deviation) for m in modes}
+
+    async def record_assistant_reply(
+        self, *, scope_id: str, reply_id: str, reply_text: str, is_proactive: bool = False
+    ) -> dict[str, Any]:
+        return await self.engine.record_assistant_reply(
+            scope_id=scope_id, reply_id=reply_id, reply_text=reply_text, is_proactive=is_proactive
+        )
+
+    async def heartbeat_tick(self, *, scope_id: str, commit_proactive_send: bool = False) -> dict[str, Any]:
+        return await self.engine.heartbeat_tick(scope_id=scope_id, commit_proactive_send=commit_proactive_send)
+
+    async def claim_proactive_slot(self, scope_id: str, *, intention: str = "event") -> bool:
+        res = await self.engine.claim_proactive_slot(scope_id, intention=intention)
+        return bool(res.get("claimed"))
+
+    async def run_sleep_consolidation(self, *, scope_id: str) -> dict[str, Any]:
+        return await self.engine.run_sleep_consolidation(scope_id=scope_id)
+
+    async def list_intentions(self, scope_id: str, *, limit: int = 10) -> list[DurableIntention]:
+        return await self.engine.intentions.list_for_scope(scope_id, limit=limit)
+
+    async def claim_intention(self, scope_id: str) -> DurableIntention | None:
+        return await self.engine.intentions.claim_next_planned(scope_id)
+
+    async def complete_intention(
+        self,
+        scope_id: str,
+        intention_id: str,
+        *,
+        result: Mapping[str, Any] | None = None,
+        status: str = "completed",
+        reason: str | None = None,
+    ) -> bool:
+        return await self.engine.complete_intention(
+            scope_id=scope_id, intention_id=intention_id, result=result, status=status, reason=reason
+        )
+
+    async def experience(
+        self,
+        scope_id: str,
+        reaction: str,
+        *,
+        intensity: float,
+        reflection: str | None = None,
+        mode_deltas: Mapping[str, float] | None = None,
+    ) -> dict[str, Any]:
+        return await self.engine.apply_experience(
+            scope_id=scope_id, reaction=reaction, intensity=intensity, reflection=reflection, mode_deltas=mode_deltas
+        )
+
+    async def get_artifacts(self, scope_id: str, *, limit: int = 5) -> list[CreativeArtifact]:
+        return await self.engine.get_artifacts(scope_id, limit=limit)
+
+    async def save_artifact(
+        self, *, scope_id: str, artifact_id: str, title: str, excerpt: str, status_note: str
+    ) -> CreativeArtifact:
+        return await self.engine.save_artifact(
+            scope_id=scope_id, artifact_id=artifact_id, title=title, excerpt=excerpt, status_note=status_note
+        )
+
+
+class CloudBrain:
+    """Облако BrainEngine: мозг в тенанте, аппрайзер и контент жизни — в боте."""
+
+    kind = "cloud"
+
+    def __init__(
+        self,
+        client: Any,
+        *,
+        profile: PersonaProfile,
+        appraiser: CompanionAppraiser | None,
+        life_store: AsyncSQLiteStateStore,
+    ) -> None:
+        self.client = client  # brainengine.AsyncBrainEngine
+        self._profile = profile
+        self.appraiser = appraiser
+        self.life_store = life_store
+        self._baseline = AsyncEmotionalCore(life_store, profile=profile)._default_baseline_state()
+
+    @property
+    def profile(self) -> PersonaProfile:
+        return self._profile
+
+    async def start(self) -> None:
+        await self.life_store.initialize()
+        # Характер Кристины — персонаж тенанта по умолчанию; запись идемпотентна.
+        sheet = profile_to_dict(self._profile)
+        await self.client.set_character("__default__", sheet)
+
+    async def shutdown(self) -> None:
+        await self.client.aclose()
+        await self.life_store.close()
+
+    def now(self) -> datetime:
+        return _utc_now()
+
+    def baseline(self) -> dict[str, float]:
+        return dict(self._baseline)
+
+    async def ingest_turn(
+        self,
+        scope_id: str,
+        event_id: str,
+        text: str,
+        *,
+        history: Sequence[Mapping[str, Any]] = (),
+        state_lines: Sequence[str] = (),
+    ) -> tuple[dict[str, Any], Counterpart | None]:
+        with appraisal_turn(state_lines) as turn:
+            appraisal = await self.appraiser.assess_event(text, history=history) if self.appraiser else None
+        fields: dict[str, Any] = {}
+        if appraisal is not None:
+            fields = {
+                "reaction": appraisal.reaction,
+                "intensity": appraisal.intensity,
+                "interest_action": appraisal.interest_action,
+                "topic": _short(appraisal.topic, 120),
+                "reflection": _short(appraisal.reflection, 300),
+                "source_quote": _short(appraisal.source_quote, 300),
+                "detected_location": appraisal.detected_location,
+                "detected_timezone": appraisal.detected_timezone,
+                "environment_cue": appraisal.environment_cue,
+            }
+            fields = {k: v for k, v in fields.items() if v is not None}
+        res = await self.client.ingest(scope_id, text, event_id=event_id, **fields)
+        return res, turn.counterpart
+
+    async def get_world_context(self, *, scope_id: str) -> dict[str, Any]:
+        state = await self.client.state(scope_id)
+        return dict(state.get("world_context") or {})
+
+    async def snapshot(self, scope_id: str) -> dict[str, Any]:
+        state = await self.client.state(scope_id)
+        return {
+            "fast_state": state.get("fast_state") or {},
+            "dominant_modes": _dominant(state.get("modes") or [], DOMINANT_MODES),
+        }
+
+    async def mode_deviations(self, scope_id: str) -> dict[str, float]:
+        state = await self.client.state(scope_id)
+        return {str(m["name"]): float(m.get("deviation", 0.0)) for m in state.get("modes") or []}
+
+    async def record_assistant_reply(
+        self, *, scope_id: str, reply_id: str, reply_text: str, is_proactive: bool = False
+    ) -> dict[str, Any]:
+        return await self.client.reply(scope_id, reply_id, reply_text[:8000], is_proactive=is_proactive)
+
+    async def heartbeat_tick(self, *, scope_id: str, commit_proactive_send: bool = False) -> dict[str, Any]:
+        return await self.client.heartbeat(scope_id, commit_proactive_send=commit_proactive_send)
+
+    async def claim_proactive_slot(self, scope_id: str, *, intention: str = "event") -> bool:
+        res = await self.client.claim_proactive_slot(scope_id, intention=intention)
+        return bool(res.get("claimed"))
+
+    async def run_sleep_consolidation(self, *, scope_id: str) -> dict[str, Any]:
+        return await self.client.sleep(scope_id)
+
+    async def list_intentions(self, scope_id: str, *, limit: int = 10) -> list[DurableIntention]:
+        return [intention_from_dict(scope_id, item) for item in await self.client.intentions(scope_id, limit=limit)]
+
+    async def claim_intention(self, scope_id: str) -> DurableIntention | None:
+        item = await self.client.claim_intention(scope_id)
+        return intention_from_dict(scope_id, item) if item else None
+
+    async def complete_intention(
+        self,
+        scope_id: str,
+        intention_id: str,
+        *,
+        result: Mapping[str, Any] | None = None,
+        status: str = "completed",
+        reason: str | None = None,
+    ) -> bool:
+        return await self.client.complete_intention(
+            scope_id, intention_id, result=result, status=status, reason=(reason or None)
+        )
+
+    async def experience(
+        self,
+        scope_id: str,
+        reaction: str,
+        *,
+        intensity: float,
+        reflection: str | None = None,
+        mode_deltas: Mapping[str, float] | None = None,
+    ) -> dict[str, Any]:
+        return await self.client.experience(
+            scope_id,
+            reaction,
+            intensity=intensity,
+            reflection=(reflection or "")[:300] or None,
+            mode_deltas=mode_deltas,
+        )
+
+    async def get_artifacts(self, scope_id: str, *, limit: int = 5) -> list[CreativeArtifact]:
+        return await self.life_store.list_artifacts(scope_id, limit=limit)
+
+    async def save_artifact(
+        self, *, scope_id: str, artifact_id: str, title: str, excerpt: str, status_note: str
+    ) -> CreativeArtifact:
+        art = CreativeArtifact(
+            artifact_id=artifact_id.strip(),
+            scope_id=scope_id.strip(),
+            title=title.strip(),
+            excerpt=excerpt.strip(),
+            status_note=status_note.strip(),
+            updated_at=self.now(),
+        )
+        await self.life_store.upsert_artifact(art)
+        return art
+
+
+def create_brain(
+    *,
+    profile: PersonaProfile,
+    appraisal_llm: Any | None,
+    local_db: str,
+    life_db: str = "data/companion_life.db",
+    env: Mapping[str, str] | None = None,
+) -> LocalBrain | CloudBrain:
+    """Мозг по COMPANION_BRAIN_BACKEND (local по умолчанию). Облаку нужен BRAINENGINE_API_KEY."""
+    env = os.environ if env is None else env
+    backend = (env.get("COMPANION_BRAIN_BACKEND") or "local").strip().lower()
+    if backend == "local":
+        engine = BrainEngine(store=AsyncSQLiteStateStore(db_path=local_db), llm=appraisal_llm, profile=profile)
+        if appraisal_llm is not None:
+            # Тот же один LLM-вызов оценки, но с состоянием Кристины и чувствами собеседника.
+            engine.appraiser = CompanionAppraiser(appraisal_llm, profile=engine.profile, clock=engine.clock)
+        return LocalBrain(engine)
+    if backend != "cloud":
+        raise ValueError(f"COMPANION_BRAIN_BACKEND must be 'local' or 'cloud', got {backend!r}")
+
+    from brainengine import AsyncBrainEngine  # SDK нужен только облачному режиму
+
+    api_key = (env.get("BRAINENGINE_API_KEY") or "").strip()
+    if not api_key:
+        raise ValueError("COMPANION_BRAIN_BACKEND=cloud needs BRAINENGINE_API_KEY (the tenant key)")
+    client = AsyncBrainEngine(
+        api_key=api_key,
+        base_url=(env.get("BRAINENGINE_URL") or DEFAULT_CLOUD_URL).strip(),
+        timeout=float(env.get("BRAINENGINE_TIMEOUT_SECONDS") or 10.0),
+    )
+    appraiser = None
+    if appraisal_llm is not None:
+        from kristina_brain import SystemClock
+
+        appraiser = CompanionAppraiser(appraisal_llm, profile=profile, clock=SystemClock(profile.timezone))
+    life_path = (env.get("COMPANION_LIFE_DB") or life_db).strip()
+    return CloudBrain(client, profile=profile, appraiser=appraiser, life_store=AsyncSQLiteStateStore(db_path=life_path))

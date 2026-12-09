@@ -151,14 +151,9 @@ def _ago(delta_hours: float) -> str:
     return f"{days} дн. назад"
 
 
-def axis_baseline(engine: Any) -> dict[str, float] | None:
-    """Норма быстрых осей для профиля персоны (None, если ядро её не отдаёт).
-
-    В kristina-brain-core 1.5.x норму считает AsyncEmotionalCore._default_baseline_state();
-    публичного метода пока нет, поэтому обращение обёрнуто: если метод исчезнет,
-    блок состояния просто останется без строки «Сейчас».
-    """
-    getter = getattr(getattr(engine, "emotions", None), "_default_baseline_state", None)
+def axis_baseline(brain: Any) -> dict[str, float] | None:
+    """Норма быстрых осей для профиля персоны (None, если мозг её не отдаёт)."""
+    getter = getattr(brain, "baseline", None)
     if not callable(getter):
         return None
     try:
@@ -442,7 +437,7 @@ def proactive_intention_note(intention: str, lang: str = "ru") -> str:
 
 
 async def claim_proactive_slot(
-    engine: Any,
+    brain: Any,
     scope_id: str,
     *,
     silence_hours: float | None,
@@ -458,74 +453,35 @@ async def claim_proactive_slot(
     выполняется без захвата слота: состояние живёт, но сообщение не уходит.
     """
     ready = silence_hours is not None and silence_hours >= min_silence_hours
-    tick = await engine.heartbeat_tick(scope_id=scope_id, commit_proactive_send=ready)
+    tick = await brain.heartbeat_tick(scope_id=scope_id, commit_proactive_send=ready)
     if ready and tick_wants_send(tick):
         return dict(tick)
     return None
 
 
-async def snapshot_for_prompt(engine: Any, scope_id: str) -> dict[str, Any]:
+async def snapshot_for_prompt(brain: Any, scope_id: str) -> dict[str, Any]:
     """Снимок состояния для проактивного сообщения в форме, которую понимает format_brain_context."""
-    fast = await engine.emotions.get_emotional_state(scope_id)
-    dominant = await engine.modes.dominant(scope_id, limit=3)
-    return {
-        "fast_state": fast,
-        "dominant_modes": [{"name": m.name, "deviation": m.deviation} for m in dominant],
-    }
+    return await brain.snapshot(scope_id)
 
 
 # Причины, по которым Кристина сейчас не пишет первой: это тишина, а не слабый импульс.
 SILENCE_REASONS = frozenset({"wants_space", "quiet_hours", "counterparty_quiet_hours", "user_requested_space"})
 
 
-async def silence_reason(engine: Any, scope_id: str) -> str:
+async def silence_reason(brain: Any, scope_id: str) -> str:
     """Причина тишины для непрошеного сообщения (утренний сон и т.п.) или '' — писать можно.
 
     Тишина — это: собеседник просил паузу, ночь у Кристины, ночь у собеседника или ей самой
     нужна дистанция (wants_space). Слабый импульс, кулдаун и суточный лимит тишиной не
-    считаются: они про спонтанную инициативу, а не про «не беспокоить».
-
-    Сначала выполняется обычный тик сердцебиения — он освежает состояние (затухание эмоций).
-    Но причина из тика может быть скрыта: кулдаун и суточный лимит ядро проверяет раньше
-    тихих часов и дистанции. Поэтому решение пересчитывается теми же DesireEngine и
-    DecisionEngine ядра на чистом контексте, без кулдауна и лимита.
+    считаются. Причину считает ядро (``silence_reason`` в тике сердцебиения, ядро 1.11.1+):
+    дистанцию оно пересчитывает без кулдауна и лимита, чтобы они её не скрывали. Тик заодно
+    освежает состояние (затухание эмоций).
     """
-    now = engine.clock.now_utc()
-
-    try:
-        from kristina_brain.dialogue import dialogue_proactive_block_reason
-    except ImportError:  # другая версия ядра: проверка паузы останется только через тик
-        dialogue_proactive_block_reason = None  # type: ignore[assignment]
-    if dialogue_proactive_block_reason is not None:
-        state = await engine.store.get_dialogue_state(scope_id)
-        if dialogue_proactive_block_reason(state, now) == "user_requested_space":
-            return "user_requested_space"
-
-    tick = await engine.heartbeat_tick(scope_id=scope_id, commit_proactive_send=False)
-    effective = tick.get("effective_decision") if isinstance(tick, Mapping) else None
-    reason = str(effective.get("reason") or "") if isinstance(effective, Mapping) else ""
-    if reason in SILENCE_REASONS:
-        return reason
-
-    fast = await engine.emotions.get_emotional_state(scope_id)
-    if bool(fast.get("is_night")):
-        return "quiet_hours"
-    world = tick.get("world_clock") if isinstance(tick, Mapping) else None
-    if isinstance(world, Mapping) and bool(world.get("counterparty_is_night")):
-        return "counterparty_quiet_hours"
-
-    schedule = await engine.store.get_proactive_schedule(scope_id)
-    last_activity = getattr(schedule, "last_user_activity", None)
-    hours = max(0.0, (now - last_activity).total_seconds() / 3600.0) if last_activity else 4.0
-    context: dict[str, Any] = {"hours_since_contact": hours}
-    if getattr(engine.profile, "enable_slow_modes_in_decisions", True):
-        context["organism_projection"] = await engine.modes.project(scope_id)
-    desires = engine.desire_engine.calculate(fast, context)
-    decision = engine.decision_engine.decide(desires, {}, now=now)
-    return "wants_space" if decision.reason == "wants_space" else ""
+    tick = await brain.heartbeat_tick(scope_id=scope_id, commit_proactive_send=False)
+    reason = tick.get("silence_reason") if isinstance(tick, Mapping) else None
+    return reason if isinstance(reason, str) and reason in SILENCE_REASONS else ""
 
 
-async def mode_deviations(engine: Any, scope_id: str) -> dict[str, float]:
+async def mode_deviations(brain: Any, scope_id: str) -> dict[str, float]:
     """Отклонения всех медленных мод от нормы: {имя: отклонение} — для материала сна."""
-    modes = await engine.modes.dominant(scope_id, limit=64)
-    return {m.name: float(m.deviation) for m in modes}
+    return await brain.mode_deviations(scope_id)

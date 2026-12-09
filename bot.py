@@ -14,7 +14,7 @@ import tempfile
 import threading
 import time
 from dataclasses import is_dataclass, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 from contextlib import AbstractContextManager
@@ -34,11 +34,10 @@ from telegram.ext import (
 
 from kristina_brain import (
     AI_COMPANION_PACK,
-    AsyncSQLiteStateStore,
-    BrainEngine,
     HTTPXChatCompletionsProvider,
     PersonaProfile,
 )
+from brain_backend import CloudBrain, LocalBrain, create_brain
 from brain_context import (
     axis_baseline,
     claim_proactive_slot,
@@ -49,7 +48,7 @@ from brain_context import (
     silence_reason,
     snapshot_for_prompt,
 )
-from companion_appraisal import CompanionAppraiser, Counterpart, appraisal_turn
+from companion_appraisal import Counterpart
 from daily_marks import DRAFT_KEY, DailyMarks, sleep_key, utc_day
 from dream_diary import DreamDiaryStore, register_dream_handlers
 from long_memory import (
@@ -144,7 +143,8 @@ STARS_SERVICE = create_service_from_env()
 attach_to_entitlement_store(STORE, STARS_SERVICE)
 DREAM_STORE = DreamDiaryStore(DREAM_DIARY_DB)
 MORNING_DREAMS_TICK = None
-BRAIN_ENGINE: BrainEngine | None = None
+# Мозг Кристины: встроенный движок или облако BrainEngine (COMPANION_BRAIN_BACKEND, ADR-0005).
+BRAIN: LocalBrain | CloudBrain | None = None
 PROACTIVE_TASK: asyncio.Task[None] | None = None
 DELIVERY = DeliveryQueue()
 BIOGRAPHY = load_biography(BIOGRAPHY_PATH)
@@ -259,12 +259,14 @@ def _build_companion_profile() -> PersonaProfile:
             persona_system_prompt=SFW_FLIRT_SYSTEM_PROMPT,
             proactive_threshold=float(os.getenv("KRISTINA_PROACTIVE_THRESHOLD", "0.48")),
             enable_slow_modes_in_decisions=True,
+            language="ru",  # ядро 1.10+: строки состояния для LLM — по-русски
         )
     return PersonaProfile(
         persona_id="kristina_affection",
         display_name="Кристина",
         persona_system_prompt=SFW_FLIRT_SYSTEM_PROMPT,
         enable_slow_modes_in_decisions=True,
+        language="ru",
     )
 
 
@@ -278,7 +280,7 @@ def _format_brain_context(
     return format_brain_context(
         ingest_res,
         world_ctx,
-        baseline=axis_baseline(BRAIN_ENGINE),
+        baseline=axis_baseline(BRAIN),
         counterpart_affect=counterpart.affect if counterpart else "",
         counterpart_need=counterpart.need if counterpart else "",
         extra_lines=extra_lines,
@@ -291,7 +293,7 @@ def _user_now(world_ctx: dict[str, Any] | None) -> datetime:
     if isinstance(local_iso, str) and local_iso:
         with contextlib.suppress(ValueError):
             return datetime.fromisoformat(local_iso)
-    return BRAIN_ENGINE.clock.now_utc() if BRAIN_ENGINE is not None else datetime.now(timezone.utc)
+    return BRAIN.now() if BRAIN is not None else datetime.now(timezone.utc)
 
 
 def _user_today(world_ctx: dict[str, Any] | None) -> date:
@@ -302,16 +304,16 @@ def _user_today(world_ctx: dict[str, Any] | None) -> date:
 async def _persona_prompt(user_id: int, today: date | None = None) -> str:
     """Персона + биография и текст в работе + память о собеседнике (без блока состояния)."""
     draft_line = ""
-    if BRAIN_ENGINE is not None:
+    if BRAIN is not None:
         try:
-            draft_line = await current_draft_line(BRAIN_ENGINE)
+            draft_line = await current_draft_line(BRAIN)
         except Exception:
             logger.exception("Reading Kristina's current draft failed")
     draft_day = MARKS.payload(DRAFT_KEY, utc_day())
     people_history: list[dict[str, str]] = []
-    if BRAIN_ENGINE is not None and PEOPLE:
+    if BRAIN is not None and PEOPLE:
         with contextlib.suppress(Exception):
-            people_history = await recent_people_stories(BRAIN_ENGINE)
+            people_history = await recent_people_stories(BRAIN)
     life = life_block(BIOGRAPHY, draft_line, draft_day, PEOPLE, people_history)
     return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(MEMORY.get(user_id), today)
 
@@ -328,10 +330,10 @@ def _save_sleep_report(scope_id: str, report: dict[str, Any]) -> None:
 
 async def _consolidate_once_today(scope_id: str) -> None:
     """Ночная консолидация — не чаще раза в сутки, даже если бот перезапускали."""
-    if BRAIN_ENGINE is None or MARKS.done(sleep_key(scope_id), utc_day()):
+    if BRAIN is None or MARKS.done(sleep_key(scope_id), utc_day()):
         return
     try:
-        report = await BRAIN_ENGINE.run_sleep_consolidation(scope_id=scope_id)
+        report = await BRAIN.run_sleep_consolidation(scope_id=scope_id)
     except Exception:
         logger.exception("Sleep consolidation failed for scope=%s", scope_id)
         return  # отметки нет — повторим на следующем проходе
@@ -340,13 +342,13 @@ async def _consolidate_once_today(scope_id: str) -> None:
 
 async def _advance_draft_once_today() -> None:
     """Текст Кристины продвигается не чаще раза в сутки; при сбое — повтор на следующем проходе."""
-    if BRAIN_ENGINE is None or not LIFE_AUTOUPDATE:
+    if BRAIN is None or not LIFE_AUTOUPDATE:
         return
     today = utc_day()
     if MARKS.done(DRAFT_KEY, today):
         return
     try:
-        day = await advance_draft(BRAIN_ENGINE, _call_llm, BIOGRAPHY, PEOPLE, PEOPLE_NAMES)
+        day = await advance_draft(BRAIN, _call_llm, BIOGRAPHY, PEOPLE, PEOPLE_NAMES)
     except Exception:
         logger.exception("Advancing Kristina's draft failed")
         return
@@ -362,7 +364,7 @@ async def _advance_draft_once_today() -> None:
 
 async def _feel_draft_day_once(scope_id: str) -> None:
     """Её день с текстом отражается в состоянии разговора с собеседником — один раз за сутки."""
-    if BRAIN_ENGINE is None:
+    if BRAIN is None:
         return
     today = utc_day()
     draft_day = MARKS.payload(DRAFT_KEY, today)
@@ -370,7 +372,7 @@ async def _feel_draft_day_once(scope_id: str) -> None:
     if not draft_day or MARKS.done(felt_key, today):
         return
     try:
-        await feel_draft_day(BRAIN_ENGINE, scope_id, draft_day)
+        await feel_draft_day(BRAIN, scope_id, draft_day)
     except Exception:
         logger.exception("Applying Kristina's draft day failed for scope=%s", scope_id)
         return
@@ -378,16 +380,16 @@ async def _feel_draft_day_once(scope_id: str) -> None:
 
 
 async def _draft_line_for_dreams() -> str:
-    return await current_draft_line(BRAIN_ENGINE) if BRAIN_ENGINE is not None else ""
+    return await current_draft_line(BRAIN) if BRAIN is not None else ""
 
 
 async def _thought_line(scope_id: str) -> str:
     """Свежая мысль Кристины о теме собеседника либо тема, к которой она хочет вернуться."""
-    if BRAIN_ENGINE is None:
+    if BRAIN is None:
         return ""
     try:
-        intentions = await BRAIN_ENGINE.intentions.list_for_scope(scope_id, limit=3)
-        return intention_line(intentions, BRAIN_ENGINE.clock.now_utc())
+        intentions = await BRAIN.list_intentions(scope_id, limit=3)
+        return intention_line(intentions, BRAIN.now())
     except Exception:
         logger.exception("Reading intentions failed for scope=%s", scope_id)
         return ""
@@ -419,11 +421,11 @@ async def _refresh_long_memory(user_id: int, mentioned_date: bool = False) -> No
 
 async def _state_lines_for_appraisal(scope_id: str) -> list[str]:
     """Состояние Кристины перед репликой — словами, для аппрайзера. Сбой не мешает ответу."""
-    if BRAIN_ENGINE is None:
+    if BRAIN is None:
         return []
     try:
-        snapshot = await snapshot_for_prompt(BRAIN_ENGINE, scope_id)
-        return describe_state(snapshot, axis_baseline(BRAIN_ENGINE))
+        snapshot = await snapshot_for_prompt(BRAIN, scope_id)
+        return describe_state(snapshot, axis_baseline(BRAIN))
     except Exception:
         logger.exception("State snapshot for appraisal failed for scope=%s", scope_id)
         return []
@@ -548,10 +550,10 @@ async def _send_proactive_now(
     ядра (например, «у собеседника сегодня экзамен»), extra_lines добавляются в блок состояния.
     Возвращает False, если ядро отклонило текст как повтор уже заданного вопроса.
     """
-    if BRAIN_ENGINE is None:
+    if BRAIN is None:
         return False
-    world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id)
-    state_snapshot = await snapshot_for_prompt(BRAIN_ENGINE, scope_id)
+    world_ctx = await BRAIN.get_world_context(scope_id=scope_id)
+    state_snapshot = await snapshot_for_prompt(BRAIN, scope_id)
     last_user_txt = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
     p_lang = detect_user_lang(None, last_user_txt)
     why = reason_note or proactive_intention_note(proactive_intention(tick), p_lang)
@@ -570,7 +572,7 @@ async def _send_proactive_now(
         max_tokens=2500,
     )
     # Проверка на повтор уже заданного вопроса — до отправки, а не после.
-    recorded = await BRAIN_ENGINE.record_assistant_reply(
+    recorded = await BRAIN.record_assistant_reply(
         scope_id=scope_id,
         reply_id=f"proactive:{int(time.time())}",
         reply_text=proactive_text,
@@ -617,10 +619,10 @@ async def _send_event_reminder_if_due(application: Application, user_id: int, re
     ядро не хочет тишины (дистанция, ночь, просьба о паузе), она не ждёт его ответа, он
     не пишет прямо сейчас, и ядро выдаёт слот (суточный лимит и кулдаун общие с обычным проактивом).
     """
-    if BRAIN_ENGINE is None:
+    if BRAIN is None:
         return False
     scope_id = f"companion:{hash_telegram_user(user_id)}"
-    world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id)
+    world_ctx = await BRAIN.get_world_context(scope_id=scope_id)
     local_now = _user_now(world_ctx)
     today = local_now.date()
     # Событие, которое идёт прямо сейчас (в пределах часа от его времени), пропускаем:
@@ -634,33 +636,17 @@ async def _send_event_reminder_if_due(application: Application, user_id: int, re
     if not pending:
         return False
 
-    now = BRAIN_ENGINE.clock.now_utc()
     if not (EVENT_REMINDER_FROM_HOUR <= local_now.hour < EVENT_REMINDER_TO_HOUR):
         return False
-    if await silence_reason(BRAIN_ENGINE, scope_id):
+    if await silence_reason(BRAIN, scope_id):
         return False
-    from kristina_brain.dialogue import dialogue_proactive_block_reason
-
-    if dialogue_proactive_block_reason(await BRAIN_ENGINE.store.get_dialogue_state(scope_id), now):
-        return False  # она уже написала и ждёт ответа — второй раз подряд не пишет
     silence = HISTORY.hours_since_last_user_message(user_id)
     if silence is None or silence < PROACTIVE_MIN_SILENCE_HOURS:
         return False  # они сейчас общаются — о дате она вспомнит в разговоре
 
-    schedule = await BRAIN_ENGINE.store.get_proactive_schedule(scope_id)
-    count = schedule.proactive_count_24h
-    if schedule.last_proactive_at and now - schedule.last_proactive_at >= timedelta(hours=24):
-        count = 0
-    if count >= BRAIN_ENGINE.decision_engine.max_proactive_per_24h:
-        return False
-    claimed = await BRAIN_ENGINE.store.try_claim_proactive_slot(
-        scope_id,
-        claimed_at=now,
-        next_opportunity_at=now + timedelta(seconds=BRAIN_ENGINE.profile.proactive_cooldown_seconds),
-        cutoff_24h=now - timedelta(hours=24),
-        recent_intentions=tuple(list(schedule.recent_intentions[-9:]) + ["event"]),
-    )
-    if not claimed:
+    # Слот ядра: не пишет второй раз подряд, пока ждёт ответа, и делит суточный лимит
+    # и кулдаун с обычными первыми сообщениями (ядро 1.11.1+).
+    if not await BRAIN.claim_proactive_slot(scope_id, intention="event"):
         return False
 
     day, event, phase = pending[0]
@@ -678,12 +664,12 @@ async def _send_event_reminder_if_due(application: Application, user_id: int, re
 
 async def _send_proactive_if_due(application: Application, user_id: int, recent: list[dict[str, str]]) -> bool:
     """Один шаг проактива для одного пользователя. Возвращает True, если сообщение ушло."""
-    if BRAIN_ENGINE is None:
+    if BRAIN is None:
         return False
     scope_id = f"companion:{hash_telegram_user(user_id)}"
     # Слот (суточный лимит и кулдаун) занимается до генерации: см. claim_proactive_slot.
     tick = await claim_proactive_slot(
-        BRAIN_ENGINE,
+        BRAIN,
         scope_id,
         silence_hours=HISTORY.hours_since_last_user_message(user_id),
         min_silence_hours=PROACTIVE_MIN_SILENCE_HOURS,
@@ -702,7 +688,7 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
     await asyncio.sleep(45)
     while True:
         try:
-            if BRAIN_ENGINE is not None and LLM_API_KEY:
+            if BRAIN is not None and LLM_API_KEY:
                 await _advance_draft_once_today()
                 for user_id in STORE.get_active_pro_user_ids():
                     if not STORE.is_age_verified(user_id):
@@ -715,7 +701,7 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
                         await _consolidate_once_today(scope_id)
                         await _feel_draft_day_once(scope_id)
                         # Кристина обдумывает тему, которая зацепила её в прошлом разговоре.
-                        await think_over_intention(BRAIN_ENGINE, scope_id, _call_llm, BIOGRAPHY, recent)
+                        await think_over_intention(BRAIN, scope_id, _call_llm, BIOGRAPHY, recent)
                         if not await _send_event_reminder_if_due(application, user_id, recent):
                             await _send_proactive_if_due(application, user_id, recent)
                     except Exception:
@@ -744,11 +730,11 @@ async def proactive_check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
             "поэтому фоновый цикл проактивности тебя пропускает."
         )
         return
-    if BRAIN_ENGINE is None:
-        await msg.reply_text("BRAIN_ENGINE ещё запускается, подожди 5 секунд.")
+    if BRAIN is None:
+        await msg.reply_text("Мозг ещё запускается, подожди 5 секунд.")
         return
     scope_id = f"companion:{hash_telegram_user(user.id)}"
-    tick = await BRAIN_ENGINE.heartbeat_tick(scope_id=scope_id, commit_proactive_send=False)
+    tick = await BRAIN.heartbeat_tick(scope_id=scope_id, commit_proactive_send=False)
     eff = tick.get("effective_decision", {}) if isinstance(tick, dict) else {}
     recent = HISTORY.recent(user.id, limit=10)
     await msg.reply_text(
@@ -758,7 +744,9 @@ async def proactive_check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"• action: {eff.get('action')}\n"
         f"• intention: {eff.get('intention')}\n"
         f"• score: {eff.get('score')}\n"
-        f"• reason: {eff.get('reason')}"
+        f"• reason: {eff.get('reason')}\n"
+        f"• тишина: {tick.get('silence_reason') or '—'}\n"
+        f"• мозг: {BRAIN.kind}"
     )
     if context.args and context.args[0].strip().lower() == "send":
         if not recent:
@@ -768,8 +756,7 @@ async def proactive_check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def post_init(application: Application) -> None:
-    global BRAIN_ENGINE, PROACTIVE_TASK, APPRAISAL_LLM
-    brain_store = AsyncSQLiteStateStore(db_path=BRAIN_STATE_DB)
+    global BRAIN, PROACTIVE_TASK, APPRAISAL_LLM
     appraisal_provider = (
         HTTPXChatCompletionsProvider(
             api_key=LLM_API_KEY,
@@ -779,28 +766,26 @@ async def post_init(application: Application) -> None:
         if LLM_API_KEY
         else None
     )
-    BRAIN_ENGINE = BrainEngine(
-        store=brain_store,
-        llm=appraisal_provider,
-        profile=_build_companion_profile(),
-    )
-    if appraisal_provider is not None:
-        # Тот же один LLM-вызов оценки, но с состоянием Кристины и чувствами собеседника.
-        # Подмена штатного аппрайзера сохраняет шлюз гомеостаза и учёт энергии внутри ядра.
-        BRAIN_ENGINE.appraiser = CompanionAppraiser(
-            appraisal_provider,
-            profile=BRAIN_ENGINE.profile,
-            clock=BRAIN_ENGINE.clock,
-        )
     APPRAISAL_LLM = appraisal_provider
-    await BRAIN_ENGINE.start()
+    # Тот же один LLM-вызов оценки, но с состоянием Кристины и чувствами собеседника
+    # (CompanionAppraiser): во встроенном движке он подменяет штатный, в облачном режиме бот
+    # вызывает его сам и отправляет оценку в облако.
+    brain = create_brain(
+        profile=_build_companion_profile(),
+        appraisal_llm=appraisal_provider,
+        local_db=BRAIN_STATE_DB,
+        life_db=str(DATA_DIR / "companion_life.db"),
+    )
+    await brain.start()
+    BRAIN = brain
     try:
-        await ensure_seed_draft(BRAIN_ENGINE)
+        await ensure_seed_draft(BRAIN)
     except Exception:
         logger.exception("Seeding Kristina's draft failed")
     PROACTIVE_TASK = asyncio.create_task(_proactive_heartbeat_loop(application))
     logger.info(
-        "BrainEngine + Proactive Heartbeat started (db=%s, chat_model=%s, appraisal_model=%s, slow_modes=True)",
+        "Brain (%s) + Proactive Heartbeat started (local_db=%s, chat_model=%s, appraisal_model=%s, slow_modes=True)",
+        BRAIN.kind,
         BRAIN_STATE_DB,
         LLM_MODEL,
         APPRAISAL_LLM_MODEL,
@@ -812,9 +797,9 @@ async def post_shutdown(application: Application) -> None:
         PROACTIVE_TASK.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await PROACTIVE_TASK
-    if BRAIN_ENGINE is not None:
-        await BRAIN_ENGINE.shutdown()
-        logger.info("BrainEngine shut down cleanly")
+    if BRAIN is not None:
+        await BRAIN.shutdown()
+        logger.info("Brain (%s) shut down cleanly", BRAIN.kind)
 
 
 async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, str, float]:
@@ -828,19 +813,14 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
     ingest_res: dict[str, Any] | None = None
     world_ctx: dict[str, Any] | None = None
     counterpart: Counterpart | None = None
-    if BRAIN_ENGINE is not None:
+    if BRAIN is not None:
         try:
             await _feel_draft_day_once(scope_id)
             state_lines = await _state_lines_for_appraisal(scope_id)
-            with appraisal_turn(state_lines) as turn:
-                ingest_res = await BRAIN_ENGINE.ingest_message(
-                    scope_id=scope_id,
-                    event_id=f"tg:{update_id}",
-                    user_input=text,
-                    history=recent_history,
-                )
-            counterpart = turn.counterpart
-            world_ctx = await BRAIN_ENGINE.get_world_context(scope_id=scope_id)
+            ingest_res, counterpart = await BRAIN.ingest_turn(
+                scope_id, f"tg:{update_id}", text, history=recent_history, state_lines=state_lines
+            )
+            world_ctx = await BRAIN.get_world_context(scope_id=scope_id)
         except Exception:
             logger.exception("BrainEngine ingest/world failed for scope=%s", scope_id)
 
@@ -856,9 +836,9 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
     HISTORY.append(user_id, "user", text)
     HISTORY.append(user_id, "assistant", reply)
 
-    if BRAIN_ENGINE is not None:
+    if BRAIN is not None:
         try:
-            await BRAIN_ENGINE.record_assistant_reply(
+            await BRAIN.record_assistant_reply(
                 scope_id=scope_id,
                 reply_id=f"reply:{update_id}",
                 reply_text=reply,
@@ -867,7 +847,7 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
         except Exception:
             logger.exception("BrainEngine record_assistant_reply failed for scope=%s", scope_id)
 
-    voice_tag = voice_tag_for(ingest_res, axis_baseline(BRAIN_ENGINE), counterpart.need if counterpart else "")
+    voice_tag = voice_tag_for(ingest_res, axis_baseline(BRAIN), counterpart.need if counterpart else "")
     return reply, voice_tag, paced_delay_seconds(ingest_res, REPLY_PACING_SCALE)
 
 
@@ -996,7 +976,11 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     msg = update.effective_message
     if not user or not msg:
         return
-    brain_state = f"Brain Kristina Core: активен 🧠 (chat: {LLM_MODEL}, appraisal: {APPRAISAL_LLM_MODEL})" if BRAIN_ENGINE is not None else "Brain Kristina Core: выключен"
+    brain_state = (
+        f"Brain Kristina Core: активен 🧠 ({BRAIN.kind}; chat: {LLM_MODEL}, appraisal: {APPRAISAL_LLM_MODEL})"
+        if BRAIN is not None
+        else "Brain Kristina Core: выключен"
+    )
     tts_state = (f"вкл 🎙️ ({ELEVENLABS_MODEL_ID})" if HISTORY.is_tts_enabled(user.id) else "выкл (/tts on)") if TTS_FEATURE_ENABLED else "скоро ✨"
     lang = detect_user_lang(user.language_code)
     if lang != "ru":
@@ -1208,7 +1192,7 @@ def main() -> None:
         dream_store=DREAM_STORE,
         entitlement_store=STORE,
         history_store=HISTORY,
-        get_brain_engine=lambda: BRAIN_ENGINE,
+        get_brain_engine=lambda: BRAIN,
         call_llm=_call_llm,
         base_system_prompt=SFW_FLIRT_SYSTEM_PROMPT,
         landing_url=LANDING_URL,

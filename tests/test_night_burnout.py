@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 pytest.importorskip("kristina_brain")
 
 from kristina_brain import AI_COMPANION_PACK, AsyncSQLiteStateStore, BrainEngine  # noqa: E402
+from brain_backend import LocalBrain  # noqa: E402
 from kristina_brain.appraisal import Appraisal  # noqa: E402
 from kristina_brain.clock import FixedClock  # noqa: E402
 
@@ -38,7 +39,7 @@ async def _night(chat_messages: int) -> dict[str, float]:
             # a late chat: every reply first asks silence_reason (a heartbeat)
             for n in range(chat_messages):
                 clock.advance(minutes=5)
-                await silence_reason(engine, SCOPE)
+                await silence_reason(LocalBrain(engine), SCOPE)
                 await engine.ingest_message(
                     scope_id=SCOPE, event_id=f"m{n}", user_input="ещё не спишь?",
                     explicit_appraisal=Appraisal(reaction="neutral", intensity=0.0, source_quote="",
@@ -47,7 +48,7 @@ async def _night(chat_messages: int) -> dict[str, float]:
             # the proactive loop through the rest of the night: every 30 minutes
             for _ in range(16):
                 clock.advance(minutes=30)
-                await silence_reason(engine, SCOPE)
+                await silence_reason(LocalBrain(engine), SCOPE)
             state: dict[str, float] = (await engine.emotions.get_emotional_state(SCOPE))["state"]
             return state
         finally:
