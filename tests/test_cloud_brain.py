@@ -104,6 +104,7 @@ def test_a_conversation_turn_reaches_the_cloud_brain_with_her_own_appraisal() ->
 
             snapshot = await snapshot_for_prompt(brain, SCOPE)
             assert snapshot["fast_state"]["for_llm"].startswith("Локальное время")  # language="ru" в персонаже
+            assert snapshot["fatigue"]["level"] in ("rested", "steady") and res["fatigue"]["level"]
             assert len(snapshot["dominant_modes"]) == 3
             block = format_brain_context(res, None, baseline=axis_baseline(brain))
             assert block and isinstance(describe_state(snapshot, axis_baseline(brain)), list)

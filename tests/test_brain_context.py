@@ -287,3 +287,14 @@ def test_proactive_slot_is_claimed_once_and_respects_silence() -> None:
             assert (await s.engine.store.get_proactive_schedule(SCOPE)).proactive_count_24h == 1
 
     asyncio.run(run())
+
+
+def test_her_fatigue_shapes_the_tone_but_only_when_it_is_real() -> None:
+    from brain_context import fatigue_line
+
+    tired = format_brain_context({"fatigue": {"level": "tired"}, "fast_state": {}}, None)
+    assert "она устала" in tired and "короче" in tired
+    exhausted = format_brain_context({"fatigue": {"level": "exhausted"}, "fast_state": {}}, None)
+    assert "вымотана" in exhausted
+    assert fatigue_line({"fatigue": {"level": "rested"}}) == fatigue_line({"fatigue": {"level": "steady"}}) == ""
+    assert fatigue_line(None) == fatigue_line({"fatigue": None}) == ""

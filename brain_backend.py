@@ -143,6 +143,7 @@ class LocalBrain:
         return {
             "fast_state": fast,
             "dominant_modes": [{"name": m.name, "deviation": m.deviation} for m in dominant],
+            "fatigue": (await self.engine.fatigue_state(scope_id))["fatigue"],
         }
 
     async def mode_deviations(self, scope_id: str) -> dict[str, float]:
@@ -288,6 +289,7 @@ class CloudBrain:
         return {
             "fast_state": state.get("fast_state") or {},
             "dominant_modes": _dominant(state.get("modes") or [], DOMINANT_MODES),
+            "fatigue": state.get("fatigue"),
         }
 
     async def mode_deviations(self, scope_id: str) -> dict[str, float]:
