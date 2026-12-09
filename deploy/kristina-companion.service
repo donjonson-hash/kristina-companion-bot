@@ -9,6 +9,7 @@ EnvironmentFile=/opt/kristina-companion-bot/.env
 ExecStart=/opt/kristina-companion-bot/venv/bin/python bot.py
 Restart=always
 RestartSec=5
+LimitNOFILE=8192
 ReadWritePaths=/opt/kristina-companion-bot/data
 
 [Install]

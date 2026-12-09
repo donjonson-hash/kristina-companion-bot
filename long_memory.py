@@ -24,6 +24,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
+from contextlib import AbstractContextManager
+
+from sqlite_util import managed_connection
 
 from llm_json import extract_json_object, one_line
 
@@ -238,11 +241,10 @@ class LongMemoryStore:
             if "events" not in columns:
                 conn.execute("ALTER TABLE user_memory ADD COLUMN events TEXT NOT NULL DEFAULT '[]'")
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=15.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        return conn
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return managed_connection(
+            self.db_path, timeout=15.0, row_factory=True, pragmas=('journal_mode=WAL',)
+        )
 
     def get(self, tg_user_id: int) -> LongMemory:
         with self._lock, self._connect() as conn:
