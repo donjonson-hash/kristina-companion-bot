@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
@@ -65,6 +65,24 @@ def intention_from_dict(scope_id: str, data: Mapping[str, Any]) -> DurableIntent
     )
 
 
+# Колбэк (scope_id, отчёт консолидации) для сна, который ядро провело само (самообучение).
+SleepHook = Callable[[str, Mapping[str, Any]], None]
+
+
+def _note_auto_sleep(hook: SleepHook | None, scope_id: str, tick: Mapping[str, Any]) -> None:
+    """Если в этом тике ядро усыпило Кристину (самообучение), отдаёт отчёт сна боту."""
+    learning = tick.get("learning") if isinstance(tick, Mapping) else None
+    sleep = learning.get("auto_sleep") if isinstance(learning, Mapping) else None
+    if hook is None or not isinstance(sleep, Mapping) or not sleep.get("ran"):
+        return
+    report = sleep.get("report")
+    if isinstance(report, Mapping):
+        try:
+            hook(scope_id, report)
+        except Exception:  # noqa: BLE001 — отчёт для дневника снов не должен ронять тик
+            logger.exception("Saving the auto-sleep report failed for scope=%s", scope_id)
+
+
 def _short(text: Any, limit: int) -> str | None:
     """Текст оценки для облака: без пробелов по краям и не длиннее лимита; пустой — None."""
     cleaned = str(text or "").strip()[:limit].strip()
@@ -83,6 +101,7 @@ class LocalBrain:
 
     def __init__(self, engine: BrainEngine) -> None:
         self.engine = engine
+        self.on_auto_sleep: SleepHook | None = None
 
     @property
     def profile(self) -> PersonaProfile:
@@ -138,7 +157,9 @@ class LocalBrain:
         )
 
     async def heartbeat_tick(self, *, scope_id: str, commit_proactive_send: bool = False) -> dict[str, Any]:
-        return await self.engine.heartbeat_tick(scope_id=scope_id, commit_proactive_send=commit_proactive_send)
+        tick = await self.engine.heartbeat_tick(scope_id=scope_id, commit_proactive_send=commit_proactive_send)
+        _note_auto_sleep(self.on_auto_sleep, scope_id, tick)
+        return tick
 
     async def claim_proactive_slot(self, scope_id: str, *, intention: str = "event") -> bool:
         res = await self.engine.claim_proactive_slot(scope_id, intention=intention)
@@ -207,6 +228,7 @@ class CloudBrain:
         self._profile = profile
         self.appraiser = appraiser
         self.life_store = life_store
+        self.on_auto_sleep: SleepHook | None = None
         self._baseline = AsyncEmotionalCore(life_store, profile=profile)._default_baseline_state()
 
     @property
@@ -278,7 +300,9 @@ class CloudBrain:
         return await self.client.reply(scope_id, reply_id, reply_text[:8000], is_proactive=is_proactive)
 
     async def heartbeat_tick(self, *, scope_id: str, commit_proactive_send: bool = False) -> dict[str, Any]:
-        return await self.client.heartbeat(scope_id, commit_proactive_send=commit_proactive_send)
+        tick = await self.client.heartbeat(scope_id, commit_proactive_send=commit_proactive_send)
+        _note_auto_sleep(self.on_auto_sleep, scope_id, tick)
+        return tick
 
     async def claim_proactive_slot(self, scope_id: str, *, intention: str = "event") -> bool:
         res = await self.client.claim_proactive_slot(scope_id, intention=intention)

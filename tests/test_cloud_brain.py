@@ -66,7 +66,7 @@ class FakeLLM:
 
 
 @asynccontextmanager
-async def cloud_brain(appraisal: Any = LISBON) -> AsyncIterator[CloudBrain]:
+async def cloud_brain(appraisal: Any = LISBON, profile: Any = PROFILE) -> AsyncIterator[CloudBrain]:
     for key in ("BRAIN_CONTROL_NO_AUTH", "BRAIN_CONTROL_API_KEY"):
         os.environ.pop(key, None)
     with tempfile.TemporaryDirectory() as tmp:
@@ -82,8 +82,8 @@ async def cloud_brain(appraisal: Any = LISBON) -> AsyncIterator[CloudBrain]:
 
             brain = CloudBrain(
                 client,
-                profile=PROFILE,
-                appraiser=CompanionAppraiser(FakeLLM(appraisal), profile=PROFILE, clock=SystemClock(PROFILE.timezone)),
+                profile=profile,
+                appraiser=CompanionAppraiser(FakeLLM(appraisal), profile=profile, clock=SystemClock(profile.timezone)),
                 life_store=AsyncSQLiteStateStore(str(Path(tmp) / "life.db")),
             )
             await brain.start()
@@ -162,6 +162,26 @@ def test_silence_and_slots_come_from_the_cloud() -> None:
             assert await brain.claim_proactive_slot(SCOPE) is False
             report = await brain.run_sleep_consolidation(scope_id=SCOPE)
             assert isinstance(report, dict)
+
+    asyncio.run(run())
+
+
+def test_with_learning_the_cloud_puts_her_to_sleep_and_hands_the_report_over() -> None:
+    from datetime import datetime, timezone
+
+    hour = datetime.now(timezone.utc).hour
+    night_now = replace(PROFILE, adaptive_learning=True, timezone="UTC", night_hours=(hour, (hour + 2) % 24))
+
+    async def run() -> None:
+        async with cloud_brain(profile=night_now) as brain:
+            saved: list[str] = []
+            brain.on_auto_sleep = lambda scope, report: saved.append(scope) if report.get("dream_seed") else None
+            await brain.ingest_turn(SCOPE, "tg:1", "привет")
+            tick = await brain.heartbeat_tick(scope_id=SCOPE)
+            assert tick["learning"]["enabled"] is True and tick["learning"]["auto_sleep"]["ran"] is True
+            assert saved == [SCOPE]
+            await brain.heartbeat_tick(scope_id=SCOPE)
+            assert saved == [SCOPE]  # один сон за ночь
 
     asyncio.run(run())
 

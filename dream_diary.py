@@ -184,19 +184,22 @@ async def compose_dream_message(
     sleep_report: Mapping[str, Any] | None = None,
     draft_line: str = "",
     save_sleep_report: Callable[[str, Mapping[str, Any]], None] | None = None,
+    consolidate_if_missing: bool = True,
 ) -> tuple[str, str]:
     """Generate personalized SFW dream text + matched scene tag.
 
     sleep_report — отчёт ночной консолидации за сегодня, если она уже выполнялась (тогда
     повторно она не запускается); draft_line — строка о тексте, над которым работает Кристина;
     save_sleep_report(scope_id, report) — сохраняет отчёт, если консолидацию пришлось выполнить здесь.
+    consolidate_if_missing=False — отчёта нет, но спать здесь нельзя (её ночью усыпляет самообучение
+    ядра): сон строится из мод и текста без материала ночной консолидации.
     """
     scope_id = f"companion:{hash_telegram_user(user_id)}"
     dream_material = ""
     if brain_engine is not None:
         try:
             report = sleep_report
-            if report is None:
+            if report is None and consolidate_if_missing:
                 report = await brain_engine.run_sleep_consolidation(scope_id=scope_id)
                 if save_sleep_report is not None:
                     with contextlib.suppress(Exception):
@@ -295,6 +298,7 @@ def register_dream_handlers(
     get_sleep_report: Callable[[str], Mapping[str, Any] | None] | None = None,
     get_draft_line: Callable[[], Awaitable[str]] | None = None,
     save_sleep_report: Callable[[str, Mapping[str, Any]], None] | None = None,
+    may_consolidate: Callable[[bool], bool] | None = None,
 ) -> Callable[[], Awaitable[None]]:
     """Register `/dream` + admin `/adddream` video uploader and return morning tick coroutine.
 
@@ -396,6 +400,7 @@ def register_dream_handlers(
             sleep_report=sleep_report,
             draft_line=draft_line,
             save_sleep_report=save_sleep_report,
+            consolidate_if_missing=may_consolidate(is_pro) if may_consolidate is not None else True,
         )
 
         if teaser_only:
@@ -499,6 +504,7 @@ def register_dream_handlers(
                     sleep_report=sleep_report,
                     draft_line=draft_line,
                     save_sleep_report=save_sleep_report,
+                    consolidate_if_missing=may_consolidate(is_pro) if may_consolidate is not None else True,
                 )
                 if teaser_only:
                     is_ru_dream = detect_user_lang(None, dream_text) == "ru"
