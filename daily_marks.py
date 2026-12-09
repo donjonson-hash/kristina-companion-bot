@@ -86,6 +86,13 @@ class DailyMarks:
         return data if isinstance(data, dict) else None
 
 
+def previous_day(day: str) -> str:
+    """День перед day (YYYY-MM-DD)."""
+    from datetime import date, timedelta
+
+    return (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+
+
 def sleep_key(scope_id: str) -> str:
     return f"sleep:{scope_id}"
 

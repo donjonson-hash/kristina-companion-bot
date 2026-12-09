@@ -16,6 +16,7 @@ import time
 from dataclasses import is_dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 from contextlib import AbstractContextManager
 
@@ -49,7 +50,7 @@ from brain_context import (
     snapshot_for_prompt,
 )
 from companion_appraisal import Counterpart
-from daily_marks import DRAFT_KEY, DailyMarks, sleep_key, utc_day
+from daily_marks import DRAFT_KEY, DailyMarks, previous_day, sleep_key, utc_day
 from dream_diary import DreamDiaryStore, register_dream_handlers
 from long_memory import (
     LongMemoryStore,
@@ -103,6 +104,9 @@ LLM_MODEL = os.getenv("LLM_MODEL", "google/gemini-3.8-flash")
 APPRAISAL_LLM_MODEL = os.getenv("APPRAISAL_LLM_MODEL", "openai/gpt-4o-mini")
 HISTORY_MAX_TURNS = int(os.getenv("HISTORY_MAX_TURNS", "20"))
 BRAIN_STATE_DB = os.getenv("COMPANION_BRAIN_DB", str(DATA_DIR / "companion_brain_state.db"))
+# Самообучение ядра: ответы на её первые сообщения — награда, ночью ядро само усыпляет её и
+# учится на ней (один сон за ночь; дневник снов берёт его отчёт). 1 — включено.
+ADAPTIVE_LEARNING = os.getenv("COMPANION_ADAPTIVE_LEARNING", "0").strip().lower() in ("1", "true", "yes", "on")
 CHAT_HISTORY_DB = os.getenv("COMPANION_HISTORY_DB", str(DATA_DIR / "companion_history.db"))
 DREAM_DIARY_DB = os.getenv("COMPANION_DREAMS_DB", str(DATA_DIR / "companion_dreams.db"))
 TTS_FEATURE_ENABLED = os.getenv("TTS_FEATURE_ENABLED", "0") == "1"
@@ -260,6 +264,7 @@ def _build_companion_profile() -> PersonaProfile:
             proactive_threshold=float(os.getenv("KRISTINA_PROACTIVE_THRESHOLD", "0.48")),
             enable_slow_modes_in_decisions=True,
             language="ru",  # ядро 1.10+: строки состояния для LLM — по-русски
+            adaptive_learning=ADAPTIVE_LEARNING,
         )
     return PersonaProfile(
         persona_id="kristina_affection",
@@ -267,6 +272,7 @@ def _build_companion_profile() -> PersonaProfile:
         persona_system_prompt=SFW_FLIRT_SYSTEM_PROMPT,
         enable_slow_modes_in_decisions=True,
         language="ru",
+        adaptive_learning=ADAPTIVE_LEARNING,
     )
 
 
@@ -319,8 +325,16 @@ async def _persona_prompt(user_id: int, today: date | None = None) -> str:
 
 
 def _todays_sleep_report(scope_id: str) -> dict[str, Any] | None:
-    """Отчёт ночной консолидации, если она уже выполнялась сегодня для этого собеседника."""
-    return MARKS.payload(sleep_key(scope_id), utc_day())
+    """Отчёт ночной консолидации, если она уже выполнялась сегодня для этого собеседника.
+
+    С самообучением Кристину усыпляет ядро в её тихие часы; по UTC эта ночь может прийтись
+    на вчерашний день, поэтому годится и вчерашний отчёт.
+    """
+    today = utc_day()
+    report = MARKS.payload(sleep_key(scope_id), today)
+    if report is None and ADAPTIVE_LEARNING:
+        report = MARKS.payload(sleep_key(scope_id), previous_day(today))
+    return report
 
 
 def _save_sleep_report(scope_id: str, report: dict[str, Any]) -> None:
@@ -329,8 +343,12 @@ def _save_sleep_report(scope_id: str, report: dict[str, Any]) -> None:
 
 
 async def _consolidate_once_today(scope_id: str) -> None:
-    """Ночная консолидация — не чаще раза в сутки, даже если бот перезапускали."""
-    if BRAIN is None or MARKS.done(sleep_key(scope_id), utc_day()):
+    """Ночная консолидация — не чаще раза в сутки, даже если бот перезапускали.
+
+    С самообучением её проводит ядро само (в тихие часы, с наградой за ответы на её первые
+    сообщения); второй сон за ночь здесь не запускается, отчёт приходит в _save_sleep_report.
+    """
+    if BRAIN is None or ADAPTIVE_LEARNING or MARKS.done(sleep_key(scope_id), utc_day()):
         return
     try:
         report = await BRAIN.run_sleep_consolidation(scope_id=scope_id)
@@ -746,13 +764,26 @@ async def proactive_check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"• score: {eff.get('score')}\n"
         f"• reason: {eff.get('reason')}\n"
         f"• тишина: {tick.get('silence_reason') or '—'}\n"
-        f"• мозг: {BRAIN.kind}"
+        f"• мозг: {BRAIN.kind}\n"
+        f"• самообучение: {_learning_line(tick)}"
     )
     if context.args and context.args[0].strip().lower() == "send":
         if not recent:
             await msg.reply_text("Сначала напиши мне хотя бы одну фразу в чат, чтобы появилась история.")
             return
         await _send_proactive_now(context.application, user.id, scope_id, recent, tick)
+
+
+def _learning_line(tick: Mapping[str, Any]) -> str:
+    """Самообучение в тике: множитель желания писать первой и последний исход."""
+    learning = tick.get("learning") if isinstance(tick, Mapping) else None
+    if not isinstance(learning, Mapping) or not learning.get("enabled"):
+        return "выкл"
+    parts = [f"множитель {float(learning.get('outreach_multiplier', 1.0)):.3f}"]
+    outcome = learning.get("outcome")
+    if isinstance(outcome, Mapping) and outcome.get("outcome"):
+        parts.append(f"исход {outcome.get('outcome')} {float(outcome.get('reward', 0.0)):+.2f}")
+    return ", ".join(parts)
 
 
 async def post_init(application: Application) -> None:
@@ -776,6 +807,8 @@ async def post_init(application: Application) -> None:
         local_db=BRAIN_STATE_DB,
         life_db=str(DATA_DIR / "companion_life.db"),
     )
+    # Сон, который ядро провело само (самообучение), идёт в дневник снов вместо второго сна.
+    brain.on_auto_sleep = _save_sleep_report
     await brain.start()
     BRAIN = brain
     try:
@@ -1199,6 +1232,9 @@ def main() -> None:
         get_sleep_report=_todays_sleep_report,
         save_sleep_report=_save_sleep_report,
         get_draft_line=_draft_line_for_dreams,
+        # С самообучением Pro-собеседников усыпляет ядро; бесплатным оно сердцебиение не ведёт,
+        # и их сон по-прежнему консолидируется в момент рассказа.
+        may_consolidate=lambda is_pro: not (ADAPTIVE_LEARNING and is_pro),
     )
     app.add_handler(CallbackQueryHandler(age_confirm_cb, pattern=r"^age_confirm_18$"))
     app.add_handler(CallbackQueryHandler(scene_pick_cb, pattern=r"^scene_pick:"))
