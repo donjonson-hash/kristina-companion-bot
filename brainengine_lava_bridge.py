@@ -221,15 +221,15 @@ class BrainEngineLavaBridge:
             raise RuntimeError(f"Control Plane {method} {path} HTTP {exc.code}: {err_body}") from exc
 
     def _notify_admin_telegram(self, text: str) -> None:
-        token = (os.getenv("COMPANION_TELEGRAM_TOKEN") or "").strip()
-        admins_raw = (os.getenv("KRISTINA_ADMIN_IDS") or "").strip()
-        if not token or not admins_raw:
-            return
-        first_admin = next((x.strip() for x in admins_raw.split(",") if x.strip().isdigit()), "")
-        if not first_admin:
+        # Strict B2C/B2B isolation: NEVER send technical B2B alerts via @kristinaffection_bot!
+        # Only send if dedicated BRAINENGINE_ALERT_BOT_TOKEN & BRAINENGINE_ALERT_CHAT_ID are set.
+        token = (os.getenv("BRAINENGINE_ALERT_BOT_TOKEN") or "").strip()
+        chat_id = (os.getenv("BRAINENGINE_ALERT_CHAT_ID") or "").strip()
+        if not token or not chat_id:
             return
         try:
-            payload = json.dumps({"chat_id": int(first_admin), "text": text}).encode("utf-8")
+            target: int | str = int(chat_id) if chat_id.lstrip("-").isdigit() else chat_id
+            payload = json.dumps({"chat_id": target, "text": text}).encode("utf-8")
             req = urllib.request.Request(
                 f"https://api.telegram.org/bot{token}/sendMessage",
                 data=payload,
@@ -342,10 +342,11 @@ class BrainEngineLavaBridge:
                     )
                     conn.commit()
 
-                    self._notify_admin_telegram(
-                        f"⚡ BrainEngine B2B Sale [{spec['plan'].upper()}]\n"
-                        f"Email: {norm_email}\nTenant: {tenant_id}\nOrder: {norm_contract}"
-                    )
+                    if not norm_contract.startswith(("smoke-", "live-verify-")):
+                        self._notify_admin_telegram(
+                            f"⚡ BrainEngine B2B Sale [{spec['plan'].upper()}]\n"
+                            f"Email: {norm_email}\nTenant: {tenant_id}\nOrder: {norm_contract}"
+                        )
                     return {
                         "status": "provisioned",
                         "tenant_id": tenant_id,

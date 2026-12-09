@@ -122,16 +122,34 @@ class LavaWebhookHandler(BaseHTTPRequestHandler):
         buyer = payload.get("buyer") or {}
         product = payload.get("product") or {}
         email = str(buyer.get("email") or payload.get("email") or "")
-        offer_id = str(product.get("id") or payload.get("offerId") or "")
+        offer_obj = payload.get("offer") if isinstance(payload.get("offer"), dict) else {}
+        cand_ids = [
+            str(x).strip()
+            for x in (
+                payload.get("offerId"),
+                offer_obj.get("id"),
+                product.get("id"),
+                payload.get("productId"),
+            )
+            if x
+        ]
+        offer_id = cand_ids[0] if cand_ids else ""
         product_title = str(product.get("title") or payload.get("productTitle") or "")
         contract_id = str(payload.get("contractId") or payload.get("id") or "")
         event_id = _extract_event_id(payload, raw_body)
 
-        matched_b2b_plan = BRAIN_BRIDGE.resolve_b2b_plan(
-            offer_id,
-            product_title,
-            force_b2b=(clean_path == "/webhook/brainengine"),
-        )
+        matched_b2b_plan = None
+        for cid in cand_ids:
+            matched_b2b_plan = BRAIN_BRIDGE.resolve_b2b_plan(cid, "", force_b2b=False)
+            if matched_b2b_plan is not None:
+                offer_id = cid
+                break
+        if matched_b2b_plan is None:
+            matched_b2b_plan = BRAIN_BRIDGE.resolve_b2b_plan(
+                offer_id,
+                product_title,
+                force_b2b=(clean_path == "/webhook/brainengine"),
+            )
         if matched_b2b_plan is not None:
             try:
                 b2b_res = BRAIN_BRIDGE.process_webhook(
