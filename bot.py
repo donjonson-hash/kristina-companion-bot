@@ -53,6 +53,7 @@ from companion_appraisal import Counterpart
 from daily_marks import DRAFT_KEY, DailyMarks, previous_day, sleep_key, utc_day
 from dream_diary import DreamDiaryStore, register_dream_handlers
 from long_memory import (
+    LongMemory,
     LongMemoryStore,
     event_lines,
     event_phase,
@@ -308,7 +309,7 @@ def _user_today(world_ctx: dict[str, Any] | None) -> date:
     return _user_now(world_ctx).date()
 
 
-async def _persona_prompt(user_id: int, today: date | None = None) -> str:
+async def _persona_prompt(user_id: int, today: date | None = None, *, memory: LongMemory | None = None) -> str:
     """Персона + биография и текст в работе + память о собеседнике (без блока состояния)."""
     draft_line = ""
     if BRAIN is not None:
@@ -322,7 +323,7 @@ async def _persona_prompt(user_id: int, today: date | None = None) -> str:
         with contextlib.suppress(Exception):
             people_history = await recent_people_stories(BRAIN)
     life = life_block(BIOGRAPHY, draft_line, draft_day, PEOPLE, people_history)
-    return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(MEMORY.get(user_id), today)
+    return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(memory if memory is not None else MEMORY.get(user_id), today)
 
 
 def _todays_sleep_report(scope_id: str) -> dict[str, Any] | None:
@@ -843,6 +844,8 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
 
     scope_id = f"companion:{hash_telegram_user(user_id)}"
     recent_history = HISTORY.recent(user_id, limit=HISTORY_MAX_TURNS)
+    # Один снимок памяти для оценки, проверки ассоциации и ответа, даже во время фонового обновления.
+    memory = MEMORY.get(user_id)
 
     ingest_res: dict[str, Any] | None = None
     world_ctx: dict[str, Any] | None = None
@@ -852,7 +855,8 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
             await _feel_draft_day_once(scope_id)
             state_lines = await _state_lines_for_appraisal(scope_id)
             ingest_res, counterpart = await BRAIN.ingest_turn(
-                scope_id, f"tg:{update_id}", text, history=recent_history, state_lines=state_lines
+                scope_id, f"tg:{update_id}", text, history=recent_history, state_lines=state_lines,
+                summary=memory.summary,
             )
             world_ctx = await BRAIN.get_world_context(scope_id=scope_id)
         except Exception:
@@ -861,12 +865,12 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
     thought = await _thought_line(scope_id)
     today = _user_today(world_ctx)
     brain_block = _format_brain_context(
-        ingest_res, world_ctx, counterpart, (thought, *event_lines(MEMORY.get(user_id), today, _user_now(world_ctx)))
+        ingest_res, world_ctx, counterpart, (thought, *event_lines(memory, today, _user_now(world_ctx)))
     )
-    choice = choose_behavior(text, recent_history, counterpart, ingest_res)
+    choice = choose_behavior(text, recent_history, counterpart, ingest_res, summary=memory.summary)
     logger.info("Reply behavior mode=%s reason=%s", choice.mode, choice.reason)
     messages = reply_messages(
-        await _persona_prompt(user_id, today) + brain_block,
+        await _persona_prompt(user_id, today, memory=memory) + brain_block,
         recent_history, text, choice, STARS_SERVICE.pop_turn_directive(user_id),
     )
     reply = await _call_llm(messages, max_tokens=2500)

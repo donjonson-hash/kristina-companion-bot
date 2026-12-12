@@ -279,3 +279,55 @@ def test_unknown_turn_fields_never_become_instructions() -> None:
     )
     assert result.turn_cue == result.impulse == result.recall_quote == ""
     assert choose_behavior("так", [], result, None).mode == "speak"
+
+
+def test_reply_uses_only_this_chats_summary_and_does_not_store_stage_directions(tmp_path, monkeypatch) -> None:
+    """Один и тот же импульс у двух читателей. Источник воспоминания есть только у первого."""
+    import importlib.util
+    from unittest.mock import AsyncMock
+
+    import dotenv
+    import kristina_sfw_billing
+    import stars_billing
+    from long_memory import LongMemory
+
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda: None)
+    monkeypatch.setenv("LLM_API_KEY", "offline")
+    monkeypatch.setenv("COMPANION_HISTORY_DB", str(tmp_path / "history.db"))
+    monkeypatch.setenv("COMPANION_DREAMS_DB", str(tmp_path / "dreams.db"))
+    store = kristina_sfw_billing.EntitlementStore(str(tmp_path / "entitlements.db"))
+    stars = stars_billing.StarsBillingService(
+        bot_token="offline", payload_secret="offline-test-only", db=stars_billing.StarsLedgerDB(tmp_path / "stars.db")
+    )
+    monkeypatch.setattr(kristina_sfw_billing, "EntitlementStore", lambda: store)
+    monkeypatch.setattr(stars_billing, "create_service_from_env", lambda: stars)
+    spec = importlib.util.spec_from_file_location("isolated_bot", Path(__file__).resolve().parents[1] / "bot.py")
+    bot = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bot)
+
+    async def run() -> None:
+        summary = "В совместной истории у вокзала потерялась синяя перчатка."
+        bot.MEMORY.save(10, LongMemory(summary=summary))
+        answer = "Трамвай уже здесь."
+        bot._call_llm = AsyncMock(return_value=answer)
+        llm = FakeLLM({"reaction": "warmth", "intensity": 0.4, "turn_cue": "open",
+                       "impulse": "recall", "recall_quote": "синяя перчатка"})
+        clock = FixedClock(DAY, default_tz="Europe/Stockholm")
+        engine = BrainEngine(AsyncSQLiteStateStore(str(tmp_path / "brain.db")), llm=llm,
+                             profile=AI_COMPANION_PACK, clock=clock)
+        engine.appraiser = CompanionAppraiser(llm, profile=engine.profile, clock=clock)
+        bot.BRAIN = LocalBrain(engine)
+        await bot.BRAIN.start()
+        try:
+            for uid in (10, 20):
+                await bot.generate_reply(uid, uid, "Как странно снова здесь оказаться.")
+                assert bot.HISTORY.recent(uid)[-1] == {"role": "assistant", "content": answer}
+            assert len(llm.calls) == bot._call_llm.await_count == 2
+            first, second = [call.args[0][0]["content"] for call in bot._call_llm.await_args_list]
+            assert summary in llm.calls[0][1]["content"] and summary not in llm.calls[1][1]["content"]
+            assert summary in first and "Это пересказ" in first
+            assert summary not in second and "Это пересказ" not in second
+        finally:
+            await bot.BRAIN.shutdown()
+
+    asyncio.run(run())

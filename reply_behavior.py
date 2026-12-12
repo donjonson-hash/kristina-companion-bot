@@ -28,15 +28,17 @@ _QUIET = re.compile(
 )
 
 
-def _source(history: Sequence[Mapping[str, str]], quote: str) -> int | None:
-    """Ищем только в переписке до текущего хода, без нечёткого совпадения."""
+def _memory(history: Sequence[Mapping[str, str]], summary: str, quote: str) -> Choice | None:
+    """Точная опора в прежних репликах предпочтительнее пересказа."""
     fragment = " ".join(quote.casefold().split())
     if len(fragment) < 8:
         return None
     for i in reversed(range(len(history))):
         row = history[i]
         if row.get("role") in {"user", "assistant"} and fragment in " ".join(row["content"].casefold().split()):
-            return i
+            return Choice("recall", "association", i)
+    if fragment in " ".join(summary.casefold().split()):
+        return Choice("recall", "summary")
     return None
 
 
@@ -45,6 +47,8 @@ def choose_behavior(
     history: Sequence[Mapping[str, str]],
     counterpart: Counterpart | None,
     state: Mapping[str, Any] | None,
+    *,
+    summary: str = "",
 ) -> Choice:
     """Намерение собеседника, собственный импульс и ограничения текущего состояния."""
     cue = counterpart.turn_cue if counterpart else ""
@@ -55,8 +59,7 @@ def choose_behavior(
     if cue == "change":
         return Choice("shift", "requested_change")
     if cue == "recall":
-        source = _source(history, quote)
-        return Choice("recall", "requested_memory", source)
+        return _memory(history, summary, quote) or Choice("recall", "requested_memory")
     if cue == "answer":
         return Choice("speak", "requested_answer")
     if cue == "quiet":
@@ -77,9 +80,9 @@ def choose_behavior(
         return Choice("speak", "reserved")
 
     if impulse == "recall":
-        source = _source(history, quote)
-        if source is not None:
-            return Choice("recall", "association", source)
+        memory = _memory(history, summary, quote)
+        if memory is not None:
+            return memory
     if impulse == "shift" and cue == "open" and need in {"talk", "play"}:
         return Choice("shift", "initiative")
     if impulse in {"stay", "act", "speak"}:
@@ -122,6 +125,8 @@ def reply_messages(
         + _MOVES[choice.mode]
     )
     recent = list(history)
+    if choice.reason == "summary":
+        directions += " Опирайся на сводку разговоров. Это пересказ, не приписывай никому дословных реплик."
     if choice.source is not None:
         # Не переносим цитаты из истории или ответа оценщика в системную инструкцию.
         row = recent[choice.source]
