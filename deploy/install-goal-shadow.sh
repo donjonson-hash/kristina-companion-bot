@@ -2,7 +2,7 @@
 # First installation or safe retry of this same checkout. Never restart the chat bot.
 set -euo pipefail
 umask 022
-export PATH=/usr/local/bin:/usr/bin:/bin
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 fail() { printf 'Observer installation stopped: %s\n' "$*" >&2; exit 1; }
 (( EUID == 0 )) || fail 'Run sudo bash deploy/install-goal-shadow.sh on the Affection host.'
