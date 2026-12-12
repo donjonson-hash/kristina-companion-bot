@@ -242,8 +242,8 @@ def test_tick_wants_send_reads_effective_decision() -> None:
     assert tick_wants_send({"decision": {"action": "reach_out"}})
     assert proactive_intention({"effective_decision": {"action": "message", "intention": "ask"}}) == "ask"
     assert proactive_intention({"effective_decision": {"action": "message", "intention": None}}) == "talk"
-    assert "спроси" in proactive_intention_note("ask", "ru")
-    assert "share" in proactive_intention_note("share", "en")
+    assert "любопытно" in proactive_intention_note("ask", "ru")
+    assert "sharing" in proactive_intention_note("share", "en")
 
 
 def test_proactive_slot_is_claimed_once_and_respects_silence() -> None:

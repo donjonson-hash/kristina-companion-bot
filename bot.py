@@ -53,6 +53,7 @@ from companion_appraisal import Counterpart
 from daily_marks import DRAFT_KEY, DailyMarks, previous_day, sleep_key, utc_day
 from dream_diary import DreamDiaryStore, register_dream_handlers
 from long_memory import (
+    LongMemory,
     LongMemoryStore,
     event_lines,
     event_phase,
@@ -62,6 +63,7 @@ from long_memory import (
     upcoming_events,
 )
 from sqlite_util import managed_connection
+from reply_behavior import Episode, ExperienceLog, Receipt, reply_messages
 from reply_pacing import DeliveryQueue, paced_delay_seconds, type_for
 from voice_intonation import build_spoken_text, voice_tag_for
 from kristina_life import (
@@ -161,6 +163,7 @@ _MEMORY_DATE_REFRESHED: dict[int, float] = {}
 class PersistentChatHistory:
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
+        self.experience = ExperienceLog(db_path)
         self._lock = threading.Lock()
         with self._lock, self._connect() as conn:
             conn.executescript(
@@ -185,13 +188,34 @@ class PersistentChatHistory:
             self.db_path, timeout=15.0, row_factory=True, pragmas=('journal_mode=WAL',)
         )
 
-    def append(self, tg_user_id: int, role: str, content: str) -> None:
-        now = datetime.now(timezone.utc).isoformat()
+    @staticmethod
+    def _timestamp() -> str:
+        return datetime.now(timezone.utc).isoformat()
+
+    def append(self, tg_user_id: int, role: str, content: str) -> int:
         with self._lock, self._connect() as conn:
-            conn.execute(
+            cursor = conn.execute(
                 "INSERT INTO messages (tg_user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-                (tg_user_id, role, content, now),
+                (tg_user_id, role, content, self._timestamp()),
             )
+            return int(cursor.lastrowid)
+
+    def latest_id(self, tg_user_id: int) -> int:
+        with self._lock, self._connect() as conn:
+            return conn.execute("SELECT MAX(id) FROM messages WHERE tg_user_id=?", (tg_user_id,)).fetchone()[0] or 0
+
+    def delivered(self, user_id: int, content: str, receipt: Receipt) -> bool:
+        # Отложенная доставка после /clear не должна восстановить прошлый разговор.
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                """INSERT INTO messages (tg_user_id, role, content, created_at)
+                   SELECT tg_user_id, 'assistant', ?, ? FROM messages WHERE tg_user_id=? AND id=?""",
+                (content, self._timestamp(), user_id, receipt.incoming_id),
+            )
+            if not cursor.rowcount:
+                return False
+            self.experience.delivered(conn, user_id, int(cursor.lastrowid), receipt.focus)
+            return True
 
     def recent(self, tg_user_id: int, limit: int = HISTORY_MAX_TURNS) -> list[dict[str, str]]:
         with self._lock, self._connect() as conn:
@@ -225,6 +249,7 @@ class PersistentChatHistory:
     def clear(self, tg_user_id: int) -> None:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM messages WHERE tg_user_id = ?", (tg_user_id,))
+            self.experience.clear(conn, tg_user_id)
 
     def is_tts_enabled(self, tg_user_id: int) -> bool:
         with self._lock, self._connect() as conn:
@@ -281,8 +306,13 @@ def _format_brain_context(
     world_ctx: dict[str, Any] | None,
     counterpart: Counterpart | None = None,
     extra_lines: tuple[str, ...] = (),
+    *,
+    user_id: int,
 ) -> str:
     """Блок состояния для system prompt; логика и тесты — в brain_context.py."""
+    tracked = ()
+    with contextlib.suppress(sqlite3.Error):
+        tracked = HISTORY.experience.tracked(user_id)
     return format_brain_context(
         ingest_res,
         world_ctx,
@@ -290,6 +320,7 @@ def _format_brain_context(
         counterpart_affect=counterpart.affect if counterpart else "",
         counterpart_need=counterpart.need if counterpart else "",
         extra_lines=extra_lines,
+        tracked=tracked,
     )
 
 
@@ -307,7 +338,7 @@ def _user_today(world_ctx: dict[str, Any] | None) -> date:
     return _user_now(world_ctx).date()
 
 
-async def _persona_prompt(user_id: int, today: date | None = None) -> str:
+async def _persona_prompt(user_id: int, today: date | None = None, *, memory: LongMemory | None = None) -> str:
     """Персона + биография и текст в работе + память о собеседнике (без блока состояния)."""
     draft_line = ""
     if BRAIN is not None:
@@ -321,7 +352,7 @@ async def _persona_prompt(user_id: int, today: date | None = None) -> str:
         with contextlib.suppress(Exception):
             people_history = await recent_people_stories(BRAIN)
     life = life_block(BIOGRAPHY, draft_line, draft_day, PEOPLE, people_history)
-    return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(MEMORY.get(user_id), today)
+    return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(memory if memory is not None else MEMORY.get(user_id), today)
 
 
 def _todays_sleep_report(scope_id: str) -> dict[str, Any] | None:
@@ -401,16 +432,41 @@ async def _draft_line_for_dreams() -> str:
     return await current_draft_line(BRAIN) if BRAIN is not None else ""
 
 
-async def _thought_line(scope_id: str) -> str:
-    """Свежая мысль Кристины о теме собеседника либо тема, к которой она хочет вернуться."""
-    if BRAIN is None:
+async def _thought_line(scope_id: str, focus: Episode | None) -> str:
+    """Связь по ID намерения сохраняется и в облаке, где нет source_event_id."""
+    if BRAIN is None or not focus or not focus.intention_id:
         return ""
     try:
-        intentions = await BRAIN.list_intentions(scope_id, limit=3)
-        return intention_line(intentions, BRAIN.now())
+        intentions = await BRAIN.list_intentions(scope_id, limit=10)
+        linked = [i for i in intentions if i.kind == "topic_followup" and i.intention_id == focus.intention_id]
+        if HISTORY.experience.active_intention(focus.user_id, focus.intention_id):
+            return intention_line(linked, BRAIN.now())
     except Exception:
         logger.exception("Reading intentions failed for scope=%s", scope_id)
-        return ""
+    return ""
+
+
+def _last_delivered_reply(user_id: int) -> int | None:
+    try:
+        return HISTORY.experience.last_reply(user_id)
+    except sqlite3.Error:
+        logger.exception("Could not establish the last delivery")
+        return None
+
+
+async def _delivered(user_id: int, receipt: Receipt | None, reply: str) -> None:
+    if receipt is None:
+        return
+    try:
+        if not HISTORY.delivered(user_id, reply, receipt):
+            return
+        if BRAIN is not None and receipt.update_id is not None:
+            await BRAIN.record_assistant_reply(
+                scope_id=f"companion:{hash_telegram_user(user_id)}",
+                reply_id=f"reply:{receipt.update_id}", reply_text=reply, is_proactive=False,
+            )
+    except Exception:
+        logger.exception("Could not confirm delivered reply in history or brain")
 
 
 async def _refresh_long_memory(user_id: int, mentioned_date: bool = False) -> None:
@@ -570,25 +626,44 @@ async def _send_proactive_now(
     """
     if BRAIN is None:
         return False
+    position = HISTORY.latest_id(user_id)
+    if not position or DELIVERY.pending(user_id):
+        return False
     world_ctx = await BRAIN.get_world_context(scope_id=scope_id)
     state_snapshot = await snapshot_for_prompt(BRAIN, scope_id)
     last_user_txt = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
     p_lang = detect_user_lang(None, last_user_txt)
     why = reason_note or proactive_intention_note(proactive_intention(tick), p_lang)
     init_note = (
-        f"\n\n[Инициатива: ты сама пишешь собеседнику первой после паузы строго на языке его прошлых реплик. {why} Напиши тёплое, живое сообщение (2–4 предложения), мягко вспомнив деталь из прошлых разговоров.]"
+        f"\n\n[Ты сама пишешь первой после паузы, на языке собеседника. {why}]"
         if p_lang == "ru"
-        else f"\n\n[Initiative: you are reaching out first after a pause strictly in the exact language of the user's messages. {why} Write a warm, natural, slightly playful message (2–4 sentences) recalling a detail from earlier.]"
+        else f"\n\n[You are reaching out first after a pause, in the other person's language. {why}]"
     )
-    trig = {"role": "user", "content": "[Напиши мне первой прямо сейчас.]" if p_lang == "ru" else "[Reach out to me first right now in my language.]"}
-    thought = await _thought_line(scope_id)
+    trigger = "[Начало нового разговора]" if p_lang == "ru" else "[Start of a new conversation]"
+    focus = None
+    if not reason_note:
+        with contextlib.suppress(sqlite3.Error):
+            focus = next((e for e in HISTORY.experience.recent(user_id)
+                          if e.intention_id and not e.own_action and not e.considered), None)
+    thought = await _thought_line(scope_id, focus)
+    if not thought:
+        focus = None
     today = _user_today(world_ctx)
-    lines = (thought, *event_lines(MEMORY.get(user_id), today, _user_now(world_ctx)), *extra_lines)
-    sys_prompt = await _persona_prompt(user_id, today) + _format_brain_context(state_snapshot, world_ctx, None, lines) + init_note
+    lines = (*event_lines(MEMORY.get(user_id), today, _user_now(world_ctx)), *extra_lines)
+    sys_prompt = await _persona_prompt(user_id, today) + _format_brain_context(
+        state_snapshot, world_ctx, None, lines, user_id=user_id
+    ) + init_note
     proactive_text = await _call_llm(
-        [{"role": "system", "content": sys_prompt}, *recent, trig],
+        reply_messages(sys_prompt, recent, trigger, focus, thought),
         max_tokens=2500,
     )
+
+    def current() -> bool:
+        return (HISTORY.latest_id(user_id) == position and not DELIVERY.pending(user_id)
+                and (focus is None or HISTORY.experience.active_intention(user_id, focus.intention_id)))
+
+    if not current():
+        return False
     # Проверка на повтор уже заданного вопроса — до отправки, а не после.
     recorded = await BRAIN.record_assistant_reply(
         scope_id=scope_id,
@@ -599,30 +674,20 @@ async def _send_proactive_now(
     if not recorded.get("accepted", True):
         logger.info("Proactive message skipped for user %s: %s", user_id, recorded.get("reason"))
         return False
+    if not current():
+        return False
     await app_obj.bot.send_message(chat_id=user_id, text=proactive_text)
-    HISTORY.append(user_id, "assistant", proactive_text)
+    await _delivered(user_id, Receipt(position, focus), proactive_text)
     return True
 
 
 def _event_reason(label: str, phase: str, lang: str) -> str:
-    """Зачем Кристина пишет в день события: до него — пожелать, после — спросить, как прошло."""
+    """Ядро выбрало момент. Передаём сам повод и его время."""
     if lang == "ru":
-        if phase == "before":
-            return (f"Ты помнишь: у собеседника сегодня {label}, это ещё впереди. Напиши ему сама — пожелай "
-                    "удачи или хорошей дороги, по-своему и без пафоса; не говори, что «запомнила».")
-        if phase == "after":
-            return (f"Ты помнишь: у собеседника сегодня было {label}, это уже позади. Напиши ему сама — спроси, "
-                    "как прошло, с живым интересом; не говори, что «запомнила».")
-        return (f"Ты помнишь: у собеседника сегодня {label}. Напиши ему об этом сама — поддержи или спроси, как "
-                "прошло, смотря по времени суток; без пафоса и без напоминаний, что ты «запомнила».")
-    if phase == "before":
-        return (f"You remember the user has this today: {label}, still ahead. Write first — wish them luck or a "
-                "good trip in your own way; don't say you 'remembered'.")
-    if phase == "after":
-        return (f"You remember the user had this today: {label}, already over. Write first and ask how it went; "
-                "don't say you 'remembered'.")
-    return (f"You remember the user has this today: {label}. Write about it yourself — cheer them on or ask how it "
-            "went, depending on the time of day; no fuss and no mention that you 'remembered'.")
+        timing = {"before": "ещё впереди", "after": "уже позади"}.get(phase, "время неизвестно")
+        return f"У собеседника сегодня {label} ({timing})."
+    timing = {"before": "still ahead", "after": "already over"}.get(phase, "time unknown")
+    return f"The other person has this on their calendar today — {label} ({timing})."
 
 
 def _event_key(user_id: int, day: date, what: str) -> str:
@@ -719,7 +784,10 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
                         await _consolidate_once_today(scope_id)
                         await _feel_draft_day_once(scope_id)
                         # Кристина обдумывает тему, которая зацепила её в прошлом разговоре.
-                        await think_over_intention(BRAIN, scope_id, _call_llm, BIOGRAPHY, recent)
+                        await think_over_intention(
+                            BRAIN, scope_id, _call_llm, BIOGRAPHY, recent,
+                            is_active=lambda key, uid=user_id: HISTORY.experience.active_intention(uid, key),
+                        )
                         if not await _send_event_reminder_if_due(application, user_id, recent):
                             await _send_proactive_if_due(application, user_id, recent)
                     except Exception:
@@ -835,13 +903,25 @@ async def post_shutdown(application: Application) -> None:
         logger.info("Brain (%s) shut down cleanly", BRAIN.kind)
 
 
-async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, str, float]:
-    """Возвращает (ответ, тег интонации для озвучки, пауза в секундах от реплики собеседника до ответа)."""
+async def generate_reply(
+    user_id: int, update_id: int, text: str, *, chat_id: int | None = None, synthetic: bool = False,
+    seen_reply: int | None = None, transcript: str | None = None,
+) -> tuple[str, str, float, Receipt | None]:
+    """Готовит текст, озвучку, паузу и сведения для подтверждения доставки."""
+    # Тариф определяет лимиты и отдельный футер, но не поступок героини.
+    STARS_SERVICE.pop_turn_directive(user_id)
     if not LLM_API_KEY:
-        return "Я на связи ✨ Осталось добавить LLM_API_KEY в .env, чтобы я могла отвечать по-настоящему.", "", 0.0
+        return "Я на связи ✨ Осталось добавить LLM_API_KEY в .env, чтобы я могла отвечать по-настоящему.", "", 0.0, None
 
     scope_id = f"companion:{hash_telegram_user(user_id)}"
     recent_history = HISTORY.recent(user_id, limit=HISTORY_MAX_TURNS)
+    incoming_id = HISTORY.append(user_id, "user", text)
+    memory = MEMORY.get(user_id)
+    episodes: list[Episode] = []
+    pending = DELIVERY.pending(chat_id if chat_id is not None else user_id)
+    if not synthetic and BRAIN is not None:
+        with contextlib.suppress(sqlite3.Error):
+            episodes = HISTORY.experience.recent(user_id)
 
     ingest_res: dict[str, Any] | None = None
     world_ctx: dict[str, Any] | None = None
@@ -851,37 +931,35 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
             await _feel_draft_day_once(scope_id)
             state_lines = await _state_lines_for_appraisal(scope_id)
             ingest_res, counterpart = await BRAIN.ingest_turn(
-                scope_id, f"tg:{update_id}", text, history=recent_history, state_lines=state_lines
+                scope_id, f"tg:{update_id}", text, history=recent_history, state_lines=state_lines,
+                summary=memory.summary, episodes=[e.facts() for e in episodes],
             )
             world_ctx = await BRAIN.get_world_context(scope_id=scope_id)
         except Exception:
             logger.exception("BrainEngine ingest/world failed for scope=%s", scope_id)
 
-    thought = await _thought_line(scope_id)
+    focus = None
+    if not synthetic:
+        try:
+            focus = HISTORY.experience.observe(
+                user_id, update_id, transcript if transcript is not None else text, episodes,
+                counterpart, ingest_res, pending=pending, seen_reply=seen_reply,
+            )
+        except (sqlite3.Error, TypeError, ValueError):
+            logger.exception("Could not link reply to experience")
+    thought = await _thought_line(scope_id, focus)
     today = _user_today(world_ctx)
     brain_block = _format_brain_context(
-        ingest_res, world_ctx, counterpart, (thought, *event_lines(MEMORY.get(user_id), today, _user_now(world_ctx)))
+        ingest_res, world_ctx, counterpart, tuple(event_lines(memory, today, _user_now(world_ctx))), user_id=user_id,
     )
-    system_prompt = await _persona_prompt(user_id, today) + brain_block + STARS_SERVICE.pop_turn_directive(user_id)
-    messages = [{"role": "system", "content": system_prompt}, *recent_history, {"role": "user", "content": text}]
+    messages = reply_messages(
+        await _persona_prompt(user_id, today, memory=memory) + brain_block,
+        recent_history, text, focus, thought,
+    )
     reply = await _call_llm(messages, max_tokens=2500)
 
-    HISTORY.append(user_id, "user", text)
-    HISTORY.append(user_id, "assistant", reply)
-
-    if BRAIN is not None:
-        try:
-            await BRAIN.record_assistant_reply(
-                scope_id=scope_id,
-                reply_id=f"reply:{update_id}",
-                reply_text=reply,
-                is_proactive=False,
-            )
-        except Exception:
-            logger.exception("BrainEngine record_assistant_reply failed for scope=%s", scope_id)
-
     voice_tag = voice_tag_for(ingest_res, axis_baseline(BRAIN), counterpart.need if counterpart else "")
-    return reply, voice_tag, paced_delay_seconds(ingest_res, REPLY_PACING_SCALE)
+    return reply, voice_tag, paced_delay_seconds(ingest_res, REPLY_PACING_SCALE), Receipt(incoming_id, focus, update_id)
 
 
 def _deliver_paced(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, started: float, target_delay: float, send: Any) -> None:
@@ -970,11 +1048,12 @@ async def scene_pick_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     with contextlib.suppress(Exception):
         await context.bot.send_chat_action(chat_id=query.message.chat_id, action=ChatAction.TYPING)
     try:
-        reply, _, _ = await generate_reply(user.id, update.update_id, opener_text)
+        reply, _, _, receipt = await generate_reply(user.id, update.update_id, opener_text, synthetic=True)
     except Exception:
         logger.exception("Scene opener LLM failed for user %s", user.id)
         return
     await query.message.reply_text(reply + STARS_SERVICE.pop_turn_footer(user.id))
+    await _delivered(user.id, receipt, reply)
 
 
 async def tts_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1065,13 +1144,17 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
 
     started = time.monotonic()
+    seen_reply = _last_delivered_reply(user.id)
     with contextlib.suppress(Exception):
         await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
 
     voice_tag = ""
     target_delay = 0.0
+    receipt = None
     try:
-        reply, voice_tag, target_delay = await generate_reply(user.id, update.update_id, msg.text)
+        reply, voice_tag, target_delay, receipt = await generate_reply(
+            user.id, update.update_id, msg.text, chat_id=msg.chat_id, seen_reply=seen_reply,
+        )
     except Exception:
         logger.exception("LLM generation failed for user %s", user.id)
         reply = ("Чуть задумалась и потеряла нить — повтори, пожалуйста, ещё раз?" if detect_user_lang(user.language_code, getattr(msg, "text", "") or "") == "ru" else "Lost my train of thought for a second — say that again? ✨")
@@ -1080,6 +1163,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     async def send() -> None:
         await msg.reply_text(reply + footer)
+        await _delivered(user.id, receipt, reply)
+        context.application.create_task(_refresh_long_memory(user.id, has_date_cue(msg.text)), update=update)
 
         if TTS_FEATURE_ENABLED and HISTORY.is_tts_enabled(user.id):
             tts_q = STORE.check_and_consume_quota(user.id, action="tts")
@@ -1096,7 +1181,6 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 await msg.reply_text(tts_q.reason)
 
     _deliver_paced(update, context, msg.chat_id, started, target_delay, send)
-    context.application.create_task(_refresh_long_memory(user.id, has_date_cue(msg.text)), update=update)
 
 
 
@@ -1143,6 +1227,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     started = time.monotonic()
+    seen_reply = _last_delivered_reply(user.id)
     with contextlib.suppress(Exception):
         await context.bot.send_chat_action(chat_id=msg.chat_id, action=ChatAction.TYPING)
 
@@ -1165,8 +1250,13 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     target_delay = 0.0
+    receipt = None
     try:
-        reply, _, target_delay = await generate_reply(user.id, update.update_id, (f"[Голосовое сообщение пользователя]: {transcript}" if detect_user_lang(user.language_code, transcript) == "ru" else f"[User voice message]: {transcript}"))
+        label = "Голосовое сообщение пользователя" if detect_user_lang(user.language_code, transcript) == "ru" else "User voice message"
+        reply, _, target_delay, receipt = await generate_reply(
+            user.id, update.update_id, f"[{label}]: {transcript}", chat_id=msg.chat_id,
+            seen_reply=seen_reply, transcript=transcript,
+        )
     except Exception:
         logger.exception("LLM generation failed for voice user %s", user.id)
         reply = ("Чуть задумалась и потеряла нить — повтори, пожалуйста, ещё раз?" if detect_user_lang(user.language_code, getattr(msg, "text", "") or "") == "ru" else "Lost my train of thought for a second — say that again? ✨")
@@ -1175,9 +1265,10 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     async def send() -> None:
         await msg.reply_text(reply + footer)
+        await _delivered(user.id, receipt, reply)
+        context.application.create_task(_refresh_long_memory(user.id, has_date_cue(transcript)), update=update)
 
     _deliver_paced(update, context, msg.chat_id, started, target_delay, send)
-    context.application.create_task(_refresh_long_memory(user.id, has_date_cue(transcript)), update=update)
 
 
 ERROR_FALLBACK_RU = "Ой, у меня что-то сбилось — напиши, пожалуйста, ещё раз через минутку?"

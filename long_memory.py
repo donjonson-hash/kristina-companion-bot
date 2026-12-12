@@ -28,13 +28,14 @@ from contextlib import AbstractContextManager
 
 from sqlite_util import managed_connection
 
-from llm_json import extract_json_object, one_line
+from llm_json import excerpt, extract_json_object, one_line
 
 logger = logging.getLogger("kristina_companion.memory")
 
 MAX_FACTS = 15
 FACT_MAX_CHARS = 140
 SUMMARY_MAX_CHARS = 500
+CHARS_PER_MESSAGE = 600
 MAX_EVENTS = 10
 EVENT_MAX_CHARS = 80
 # Даты дальше года вперёд модель скорее выдумала, чем услышала.
@@ -76,6 +77,9 @@ MEMORY_SYSTEM_PROMPT = (
     "один повод записан несколько раз — объедини. what формулируй как само событие («отъезд в Берлин "
     "на поезде»), а не как пересказ разговора («он напомнил о поезде»). Записывай только то, что "
     "собеседник сказал прямо; без даты или с неясной датой — не записывай. Прошедшие события убирай.\n"
+    "В summary различай события общей художественной истории, сны и их последующее толкование. "
+    "Сохраняй причины событий, их порядок и кто что сделал. В facts и events вноси только "
+    "сведения и договорённости из реальной жизни собеседника.\n"
     "Сохраняй прежние факты и события, если новые сообщения их не опровергают; исправляй устаревшие. "
     "Не выдумывай и не записывай догадки. Пиши на языке собеседника."
 )
@@ -180,26 +184,15 @@ def event_lines(memory: LongMemory, today: date, now_local: datetime | None = No
         if day == today:
             phase = event_phase(day, event, now_local)
             if phase == "before":
-                lines.append(
-                    f"Сегодня у собеседника: {event.label} — ещё впереди; может к месту пожелать удачи "
-                    "или хорошей дороги"
-                )
+                lines.append(f"Сегодня у собеседника: {event.label} — ещё впереди")
             elif phase == "during":
                 lines.append(f"Сегодня у собеседника: {event.label} — это как раз сейчас, он, скорее всего, занят")
             elif phase == "after":
-                lines.append(
-                    f"Сегодня у собеседника было: {event.label} — уже позади; если он сам не рассказал, "
-                    "может спросить, как прошло"
-                )
+                lines.append(f"Сегодня у собеседника было: {event.label} — уже позади")
             else:
-                lines.append(
-                    f"Сегодня у собеседника: {event.label} — она помнит об этом; если он сам не заговорил, "
-                    "может спросить или поддержать к месту"
-                )
+                lines.append(f"Сегодня у собеседника: {event.label}")
         elif day == today + timedelta(days=1):
-            lines.append(
-                f"Завтра у собеседника: {event.label} — может к слову пожелать удачи или спросить, как настрой"
-            )
+            lines.append(f"Завтра у собеседника: {event.label}")
     return lines
 
 
@@ -296,7 +289,7 @@ class LongMemoryStore:
 
 def _message_entry(message: Sequence[Any]) -> dict[str, str]:
     role, content = str(message[1]), str(message[2])
-    entry = {"who": "собеседник" if role == "user" else "Кристина", "text": content[:600]}
+    entry = {"who": "собеседник" if role == "user" else "Кристина", "text": content}
     created = _parse_day(message[3]) if len(message) > 3 else None
     if created is not None:
         entry["date"] = f"{created.isoformat()} ({_WEEKDAYS_RU[created.weekday()]})"
@@ -319,7 +312,13 @@ def memory_update_messages(
         },
         ensure_ascii=False,
     )
-    dialogue = json.dumps([_message_entry(m) for m in new_messages], ensure_ascii=False)
+    entries = [_message_entry(m) for m in new_messages]
+    # Короткие реплики отдают свободное место длинным. Порядок диалога сохраняется.
+    budget = CHARS_PER_MESSAGE * len(entries)
+    for i, entry in enumerate(sorted(entries, key=lambda e: len(e["text"]))):
+        entry["text"] = excerpt(entry["text"], budget // (len(entries) - i))
+        budget -= len(entry["text"])
+    dialogue = json.dumps(entries, ensure_ascii=False)
     day = today or datetime.now(timezone.utc).date()
     user = (
         f"Сегодня: {day.isoformat()} ({_WEEKDAYS_RU[day.weekday()]}).\n"
