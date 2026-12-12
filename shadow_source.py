@@ -28,6 +28,7 @@ class View:
     cases: tuple[Case, ...]
     has_episodes: bool
     unchanged: Callable[[], bool] = field(repr=False)
+    anchors: tuple[int, ...] = field(repr=False)
 
 
 def _times(db: sqlite3.Connection, user: int) -> tuple[datetime, ...]:
@@ -95,6 +96,12 @@ def snapshot(path: Path) -> Iterator[View]:
                 GROUP BY tg_user_id ORDER BY max(id) DESC LIMIT 64""",
             _OPENERS,
         )
-        cases = tuple(_case(db, user, has_episodes) for (user,) in users)
+        cases, anchors = [], []
+        for (user,) in users:
+            # The oldest row in a conversation survives window shifts. /clear removes
+            # it, and messages.id is AUTOINCREMENT. No Telegram ID leaves this reader.
+            anchor = db.execute("SELECT min(id) FROM messages WHERE tg_user_id=?", (user,)).fetchone()[0]
+            anchors.append(anchor)
+            cases.append(_case(db, user, has_episodes))
         db.rollback()
-        yield View(cases, has_episodes, lambda: _version(db) == version)
+        yield View(tuple(cases), has_episodes, lambda: _version(db) == version, tuple(anchors))

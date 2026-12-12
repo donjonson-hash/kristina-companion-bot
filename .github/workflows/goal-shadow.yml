@@ -7,6 +7,8 @@ on:
       - "shadow_source.py"
       - "requirements-shadow.txt"
       - "deploy/kristina-goals-shadow.*"
+      - "deploy/install-goal-shadow.sh"
+      - "tests/goal-shadow-systemd.sh"
       - "tests/test_*shadow*.py"
       - "bot.py"
       - "reply_behavior.py"
@@ -43,3 +45,19 @@ jobs:
         run: python -m pip install -r requirements.txt pytest
       - name: Check existing behavior with the original core
         run: python -m pytest -q --ignore=tests/test_goal_shadow.py
+
+  systemd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Exercise the installer with a disposable SQLite fixture and a stand-in service
+        run: |
+          bash -n deploy/install-goal-shadow.sh
+          if ! /usr/bin/python3.12 -c 'import ensurepip' 2>/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y python3.12-venv
+          fi
+          bash tests/goal-shadow-systemd.sh

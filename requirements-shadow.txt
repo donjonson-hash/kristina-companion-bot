@@ -1,3 +1,3 @@
-# Install into venv-shadow, independently of the Telegram bot.
+# Install in the observer's own virtual environment, independently of the Telegram bot.
 # The core imports its FastAPI control plane at package initialization.
 kristina-brain-core[cloud] @ git+https://github.com/donjonson-hash/kristina-brain-core.git@d5e98a2100f9d9be2041ed6772c2885198e5ba75

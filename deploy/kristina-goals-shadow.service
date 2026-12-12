@@ -4,8 +4,10 @@ Description=Evaluate Kristina's goals from a read-only snapshot of conversation 
 [Service]
 Type=oneshot
 User=kristina
-WorkingDirectory=/opt/kristina-companion-bot
-ExecStart=/opt/kristina-companion-bot/venv-shadow/bin/python -B -m goal_shadow --history-db /opt/kristina-companion-bot/data/companion_history.db
+WorkingDirectory=/opt/kristina-goals-shadow
+StateDirectory=kristina-goals-shadow
+StateDirectoryMode=0700
+ExecStart=/opt/kristina-goals-shadow/venv/bin/python -B -m goal_shadow --history-db /opt/kristina-companion-bot/data/companion_history.db --state-dir /var/lib/kristina-goals-shadow
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
