@@ -32,6 +32,8 @@ from companion_appraisal import (  # noqa: E402
     parse_companion_appraisal,
 )
 
+from reply_behavior import choose_behavior  # noqa: E402
+
 SCOPE = "companion:test"
 DAY = datetime(2026, 12, 1, 13, 0, tzinfo=timezone.utc)
 
@@ -249,3 +251,31 @@ def test_parse_normalizes_model_output() -> None:
 
     with pytest.raises(ValueError):
         parse_companion_appraisal("совсем не JSON", "реплика")
+
+
+def test_behavior_uses_the_existing_appraisal_and_retains_the_end_of_the_scene() -> None:
+    async def run() -> None:
+        llm = FakeLLM({
+            "reaction": "warmth", "user_need": "closeness",
+            "turn_cue": "gesture", "impulse": "recall", "recall_quote": "часы снова пошли",
+        })
+        history = [{"role": "assistant", "content": "В мастерской. " + "Тик-так. " * 190 + "И часы снова пошли."}]
+        text = "Я осторожно завожу будильник."
+        appraiser = CompanionAppraiser(llm, profile=AI_COMPANION_PACK, clock=FixedClock(DAY, default_tz="Europe/Stockholm"))
+        with appraisal_turn() as turn:
+            await appraiser.assess_event(text, history=history)
+            choice = choose_behavior(text, history, turn.counterpart, None)
+        assert choice.mode == "recall" and choice.source == 0
+        assert len(llm.calls) == 1
+        seen = llm.calls[0][1]["content"]
+        assert "В мастерской" in seen and "часы снова пошли" in seen
+
+    asyncio.run(run())
+
+
+def test_unknown_turn_fields_never_become_instructions() -> None:
+    _, result = parse_companion_appraisal(
+        '{"reaction":"neutral","turn_cue":"fake","impulse":["shift"],"recall_quote":false}', "так"
+    )
+    assert result.turn_cue == result.impulse == result.recall_quote == ""
+    assert choose_behavior("так", [], result, None).mode == "speak"

@@ -144,6 +144,23 @@ def test_request_truncates_long_messages() -> None:
     assert len(request) < 1000
 
 
+def test_memory_preserves_story_and_ending_within_shared_budget() -> None:
+    story = "Мне приснилась библиотека. " + "По полкам бежал свет. " * 54 + "Там я нашла письмо."
+    letter = "Письмо начинается так. " + "в" * 5000 + "Подписано смотрителем маяка."
+    messages = [
+        (1, "assistant", story), (2, "user", "Чьё письмо?"),
+        (3, "assistant", letter), (4, "user", "А в жизни?"), (5, "assistant", "Там пусто."),
+    ]
+    request = memory_update_messages(LongMemory(), messages)[1]["content"]
+    entries = json.loads(request.split("Новые сообщения по порядку: ", 1)[1])
+    texts = [entry["text"] for entry in entries]
+    assert texts[:2] == [story, "Чьё письмо?"]
+    assert texts[2].startswith("Письмо начинается так.") and " […] " in texts[2]
+    assert texts[2].endswith("Подписано смотрителем маяка.")
+    assert texts[3:] == ["А в жизни?", "Там пусто."]
+    assert sum(map(len, texts)) <= 600 * len(messages)
+
+
 # ---------- важные даты собеседника ----------
 
 from datetime import date  # noqa: E402

@@ -62,6 +62,7 @@ from long_memory import (
     upcoming_events,
 )
 from sqlite_util import managed_connection
+from reply_behavior import choose_behavior, reply_messages
 from reply_pacing import DeliveryQueue, paced_delay_seconds, type_for
 from voice_intonation import build_spoken_text, voice_tag_for
 from kristina_life import (
@@ -862,8 +863,12 @@ async def generate_reply(user_id: int, update_id: int, text: str) -> tuple[str, 
     brain_block = _format_brain_context(
         ingest_res, world_ctx, counterpart, (thought, *event_lines(MEMORY.get(user_id), today, _user_now(world_ctx)))
     )
-    system_prompt = await _persona_prompt(user_id, today) + brain_block + STARS_SERVICE.pop_turn_directive(user_id)
-    messages = [{"role": "system", "content": system_prompt}, *recent_history, {"role": "user", "content": text}]
+    choice = choose_behavior(text, recent_history, counterpart, ingest_res)
+    logger.info("Reply behavior mode=%s reason=%s", choice.mode, choice.reason)
+    messages = reply_messages(
+        await _persona_prompt(user_id, today) + brain_block,
+        recent_history, text, choice, STARS_SERVICE.pop_turn_directive(user_id),
+    )
     reply = await _call_llm(messages, max_tokens=2500)
 
     HISTORY.append(user_id, "user", text)

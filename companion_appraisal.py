@@ -28,11 +28,13 @@ from typing import Any
 from kristina_brain.appraisal import Appraisal, CognitiveAppraiser
 from kristina_brain.llm_provider import LLMProviderError
 
-from llm_json import extract_json_object, one_line
+from llm_json import excerpt, extract_json_object, one_line
 
 logger = logging.getLogger("kristina_companion.appraisal")
 
 ALLOWED_NEEDS = frozenset({"support", "listen", "advice", "play", "closeness", "talk"})
+TURN_CUES = frozenset({"answer", "quiet", "gesture", "recall", "change", "open"})
+IMPULSES = frozenset({"speak", "act", "recall", "shift", "stay"})
 _NEED_ALIASES = {
     "comfort": "support",
     "empathy": "support",
@@ -76,6 +78,16 @@ APPRAISAL_SYSTEM_PROMPT = (
     "- user_need — что ему сейчас нужно от разговора, строго одно из: support (поддержка), "
     "listen (выговориться), advice (совет), play (игра, флирт, шутка), closeness (близость, тепло), "
     "talk (просто разговор).\n"
+    "- turn_cue — что предлагает собеседник в этот момент. answer — ждёт ответа, объяснения "
+    "или помощи; quiet — хочет разделить тишину, задержаться в мгновении; gesture — отвечает "
+    "действием; recall — просит что-то вспомнить; change — прямо меняет тему или просит её "
+    "сменить; open — оставляет ход тебе. Учитывай смысл на его языке. Вопрос о молчании "
+    "требует ответа. Короткая реплика сама по себе не означает quiet.\n"
+    "- impulse — чего тебе самой сейчас хочется с учётом настроения и предыдущих ходов: "
+    "speak (сказать), act (сделать), recall (вспомнить), shift (перевести разговор) или "
+    "stay (остаться в моменте без слов). Учитывай, что уже делала, не чередуй механически.\n"
+    "- recall_quote — только для воспоминания, короткий дословный фрагмент прежней реплики "
+    "из истории (8–100 знаков), связанный с этим моментом. Если опоры нет — null.\n"
     "- topic — тема реплики в 1–4 словах.\n"
     "- source_quote — ключевая цитата из реплики, до 100 символов.\n"
     "- interest_action — keep, open, resolve или ignore.\n"
@@ -85,11 +97,14 @@ APPRAISAL_SYSTEM_PROMPT = (
 
 @dataclass(frozen=True)
 class Counterpart:
-    """Что аппрайзер понял о собеседнике в этом ходе."""
+    """Сигналы текущего хода. Остаются в боте, не меняют протокол BrainEngine."""
 
     affect: str = ""
     need: str = "talk"
     aimed_at_kristina: bool | None = None
+    turn_cue: str = ""
+    impulse: str = ""
+    recall_quote: str = ""
 
 
 @dataclass
@@ -151,10 +166,15 @@ def parse_companion_appraisal(raw: str, user_input: str) -> tuple[Appraisal, Cou
     if need not in ALLOWED_NEEDS:
         need = "talk"
 
+    cue = one_line(data.get("turn_cue"), 24).lower()
+    impulse = one_line(data.get("impulse"), 24).lower()
     counterpart = Counterpart(
         affect=one_line(data.get("user_affect"), 80),
         need=need,
         aimed_at_kristina=aimed,
+        turn_cue=cue if cue in TURN_CUES else "",
+        impulse=impulse if impulse in IMPULSES else "",
+        recall_quote=one_line(data.get("recall_quote"), 100),
     )
     return appraisal, counterpart
 
@@ -176,9 +196,13 @@ class CompanionAppraiser(CognitiveAppraiser):
         else:
             parts.append("Состояние Кристины перед этой репликой: ровное, обычное для неё.")
         if history:
-            trimmed = [
-                {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))[:300]} for m in history[-6:]
-            ]
+            # Конец сцены нередко содержит вопрос или просьбу о паузе.
+            trimmed = []
+            recent = history[-6:]
+            for i, message in enumerate(recent):
+                content = str(message.get("content", ""))
+                limit = 1500 if i == len(recent) - 1 else 300
+                trimmed.append({"role": str(message.get("role", "user")), "content": excerpt(content, limit)})
             parts.append(f"Краткая история диалога (только для контекста): {json.dumps(trimmed, ensure_ascii=False)}")
         parts.append(
             "Оцени ТОЛЬКО последнюю реплику собеседника: " + json.dumps(user_input, ensure_ascii=False)
