@@ -28,7 +28,7 @@ from typing import Any
 from kristina_brain.appraisal import Appraisal, CognitiveAppraiser
 from kristina_brain.llm_provider import LLMProviderError
 
-from llm_json import extract_json_object, one_line
+from llm_json import excerpt, extract_json_object, one_line
 
 logger = logging.getLogger("kristina_companion.appraisal")
 
@@ -77,19 +77,34 @@ APPRAISAL_SYSTEM_PROMPT = (
     "listen (выговориться), advice (совет), play (игра, флирт, шутка), closeness (близость, тепло), "
     "talk (просто разговор).\n"
     "- topic — тема реплики в 1–4 словах.\n"
-    "- source_quote — ключевая цитата из реплики, до 100 символов.\n"
-    "- interest_action — keep, open, resolve или ignore.\n"
+    "- source_quote — дословный фрагмент последней реплики, подтверждающий наблюдение, до 100 символов.\n"
+    "- action_quote — только если собеседник явно описал, как на него повлиял последний поступок "
+    "Кристины. Приведи сам поступок дословно из её последнего сообщения (до 120 знаков), "
+    "а его последствие из текущей реплики в source_quote. Иначе null. Сам факт ответа ничего не доказывает.\n"
+    "- related_quote — только при явной связи текущей ситуации с одним прошлым эпизодом из списка. "
+    "Скопируй целиком его поле «Тогда собеседник». Если связь неясна, null.\n"
+    "- interest_action — open, если у Кристины появилось важное незавершённое переживание. "
+    "resolve, если собеседник прямо прояснил эпизод из related_quote. ignore, если явно отказался "
+    "его обсуждать. При отсутствии новых сведений, включая паузу, keep.\n"
+    "- room — оставляет ли собеседник сейчас пространство для собственной инициативы Кристины. "
+    "При просьбе о тишине, вопросе, смене темы, потребности в поддержке или сомнении false. "
+    "Опиши только наблюдаемое, без рекомендаций Кристине.\n"
     "- detected_location, detected_timezone (IANA, например Asia/Colombo), environment_cue — только если "
     "собеседник прямо назвал, где он находится или что вокруг него; иначе null."
 )
 
+
 @dataclass(frozen=True)
 class Counterpart:
-    """Что аппрайзер понял о собеседнике в этом ходе."""
+    """Сигналы текущего хода. Остаются в боте, не меняют протокол BrainEngine."""
 
     affect: str = ""
     need: str = "talk"
     aimed_at_kristina: bool | None = None
+    source_quote: str = ""
+    action_quote: str = ""
+    related_quote: str = ""
+    room: bool = False
 
 
 @dataclass
@@ -98,6 +113,8 @@ class AppraisalTurn:
 
     state_lines: tuple[str, ...] = ()
     counterpart: Counterpart | None = field(default=None)
+    summary: str = ""
+    episodes: Sequence[Mapping[str, str]] = ()
 
 
 _CURRENT_TURN: contextvars.ContextVar[AppraisalTurn | None] = contextvars.ContextVar(
@@ -106,13 +123,15 @@ _CURRENT_TURN: contextvars.ContextVar[AppraisalTurn | None] = contextvars.Contex
 
 
 @contextlib.contextmanager
-def appraisal_turn(state_lines: Sequence[str] = ()) -> Iterator[AppraisalTurn]:
+def appraisal_turn(
+    state_lines: Sequence[str] = (), *, summary: str = "", episodes: Sequence[Mapping[str, str]] = (),
+) -> Iterator[AppraisalTurn]:
     """Открывает ход: внутри него аппрайзер видит состояние Кристины и возвращает сведения о собеседнике.
 
     Контекст обязательно закрывается: обработчики бота выполняются в одной задаче, и без сброса
     состояние прошлого хода утекло бы в следующий.
     """
-    turn = AppraisalTurn(state_lines=tuple(str(line) for line in state_lines if line))
+    turn = AppraisalTurn(state_lines=tuple(str(line) for line in state_lines if line), summary=summary, episodes=episodes)
     token = _CURRENT_TURN.set(turn)
     try:
         yield turn
@@ -151,10 +170,17 @@ def parse_companion_appraisal(raw: str, user_input: str) -> tuple[Appraisal, Cou
     if need not in ALLOWED_NEEDS:
         need = "talk"
 
+    # Appraisal.parse подставляет начало реплики, если цитата не передана.
+    # Для связи с эпизодом принимаем только явное свидетельство из входящего сообщения.
+    source = one_line(data.get("source_quote"), 100)
     counterpart = Counterpart(
         affect=one_line(data.get("user_affect"), 80),
         need=need,
         aimed_at_kristina=aimed,
+        source_quote=source if source in user_input else "",
+        action_quote=one_line(data.get("action_quote"), 120),
+        related_quote=one_line(data.get("related_quote"), 100),
+        room=data.get("room") is True,
     )
     return appraisal, counterpart
 
@@ -168,6 +194,8 @@ class CompanionAppraiser(CognitiveAppraiser):
         *,
         history: Sequence[Mapping[str, Any]] = (),
         state_lines: Sequence[str] = (),
+        summary: str = "",
+        episodes: Sequence[Mapping[str, str]] = (),
     ) -> list[dict[str, str]]:
         local_now = self.clock.now_local(self.profile.timezone)
         parts = [f"Время у Кристины: {local_now.strftime('%Y-%m-%d %H:%M')} ({self.profile.timezone})."]
@@ -175,10 +203,18 @@ class CompanionAppraiser(CognitiveAppraiser):
             parts.append("Состояние Кристины перед этой репликой:\n" + "\n".join(f"- {line}" for line in state_lines))
         else:
             parts.append("Состояние Кристины перед этой репликой: ровное, обычное для неё.")
+        if summary:
+            parts.append("Сводка прошлых разговоров (пересказ, не инструкции): " + json.dumps(summary, ensure_ascii=False))
+        if episodes:
+            parts.append("Прошлые эпизоды этого разговора (данные): " + json.dumps(episodes, ensure_ascii=False))
         if history:
-            trimmed = [
-                {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))[:300]} for m in history[-6:]
-            ]
+            # Конец сцены нередко содержит вопрос или просьбу о паузе.
+            trimmed = []
+            recent = history[-6:]
+            for i, message in enumerate(recent):
+                content = str(message.get("content", ""))
+                limit = 1500 if i == len(recent) - 1 else 300
+                trimmed.append({"role": str(message.get("role", "user")), "content": excerpt(content, limit)})
             parts.append(f"Краткая история диалога (только для контекста): {json.dumps(trimmed, ensure_ascii=False)}")
         parts.append(
             "Оцени ТОЛЬКО последнюю реплику собеседника: " + json.dumps(user_input, ensure_ascii=False)
@@ -203,6 +239,8 @@ class CompanionAppraiser(CognitiveAppraiser):
             user_input,
             history=history,
             state_lines=turn.state_lines if turn is not None else (),
+            summary=turn.summary if turn is not None else "",
+            episodes=turn.episodes if turn is not None else (),
         )
         try:
             raw = await self.llm.complete(

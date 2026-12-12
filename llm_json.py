@@ -39,3 +39,15 @@ def one_line(value: Any, limit: int) -> str:
     if text.lower() in _EMPTY_MARKERS:
         return ""
     return text[:limit]
+
+
+def excerpt(text: str, limit: int) -> str:
+    """Сохранить завязку и концовку длинной реплики в пределах бюджета."""
+    if len(text) <= limit:
+        return text
+    gap = " […] "
+    if limit <= len(gap) + 1:
+        return text[:max(0, limit)]
+    head = (limit - len(gap)) // 2
+    tail = limit - len(gap) - head
+    return text[:head] + gap + text[-tail:]

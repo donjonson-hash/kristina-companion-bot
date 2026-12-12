@@ -127,8 +127,10 @@ class LocalBrain:
         *,
         history: Sequence[Mapping[str, Any]] = (),
         state_lines: Sequence[str] = (),
+        summary: str = "",
+        episodes: Sequence[Mapping[str, str]] = (),
     ) -> tuple[dict[str, Any], Counterpart | None]:
-        with appraisal_turn(state_lines) as turn:
+        with appraisal_turn(state_lines, summary=summary, episodes=episodes) as turn:
             res = await self.engine.ingest_message(
                 scope_id=scope_id, event_id=event_id, user_input=text, history=history
             )
@@ -260,8 +262,10 @@ class CloudBrain:
         *,
         history: Sequence[Mapping[str, Any]] = (),
         state_lines: Sequence[str] = (),
+        summary: str = "",
+        episodes: Sequence[Mapping[str, str]] = (),
     ) -> tuple[dict[str, Any], Counterpart | None]:
-        with appraisal_turn(state_lines) as turn:
+        with appraisal_turn(state_lines, summary=summary, episodes=episodes) as turn:
             appraisal = await self.appraiser.assess_event(text, history=history) if self.appraiser else None
         fields: dict[str, Any] = {}
         if appraisal is not None:

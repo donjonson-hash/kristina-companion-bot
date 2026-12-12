@@ -161,7 +161,7 @@ def test_kristina_thinks_over_a_topic_between_conversations() -> None:
             )
             assert res["scheduled_intention_id"], "ядро должно запланировать намерение по зацепившей теме"
             planned = await s.engine.intentions.list_for_scope(SCOPE, limit=3)
-            assert intention_line(planned, s.clock.now_utc()) == "Её зацепила тема «Фарерские острова» — хочет к ней вернуться"
+            assert intention_line(planned, s.clock.now_utc()) == ""  # размышления ещё не было
 
             s.clock.advance(minutes=30)  # следующий проход фонового цикла
             recent = [{"role": "user", "content": "хочу весной на Фарерские острова"}]

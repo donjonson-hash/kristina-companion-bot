@@ -61,6 +61,10 @@ class DeliveryQueue:
     def __init__(self) -> None:
         self._tails: dict[int, Any] = {}
 
+    def pending(self, chat_id: int) -> bool:
+        task = self._tails.get(chat_id)
+        return task is not None and not task.done()
+
     def pending_chats(self) -> int:
         return len(self._tails)
 
