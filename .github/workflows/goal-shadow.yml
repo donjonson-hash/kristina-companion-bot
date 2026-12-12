@@ -1,0 +1,45 @@
+name: Affection goal observer
+
+on:
+  pull_request:
+    paths:
+      - "goal_shadow.py"
+      - "shadow_source.py"
+      - "requirements-shadow.txt"
+      - "deploy/kristina-goals-shadow.*"
+      - "tests/test_*shadow*.py"
+      - "bot.py"
+      - "reply_behavior.py"
+      - "stars_billing.py"
+      - ".github/workflows/goal-shadow.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  observer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the isolated observer environment
+        run: python -m pip install -r requirements-shadow.txt
+      - name: Check the core API and exercise temporary histories
+        run: |
+          python -c "from kristina_brain import BrainEngine; assert hasattr(BrainEngine, 'consider_goals')"
+          python -m unittest discover -s tests -p 'test_*shadow*.py' -v
+
+  companion:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the existing bot environment
+        run: python -m pip install -r requirements.txt pytest
+      - name: Check existing behavior with the original core
+        run: python -m pytest -q --ignore=tests/test_goal_shadow.py
