@@ -184,26 +184,15 @@ def event_lines(memory: LongMemory, today: date, now_local: datetime | None = No
         if day == today:
             phase = event_phase(day, event, now_local)
             if phase == "before":
-                lines.append(
-                    f"Сегодня у собеседника: {event.label} — ещё впереди; может к месту пожелать удачи "
-                    "или хорошей дороги"
-                )
+                lines.append(f"Сегодня у собеседника: {event.label} — ещё впереди")
             elif phase == "during":
                 lines.append(f"Сегодня у собеседника: {event.label} — это как раз сейчас, он, скорее всего, занят")
             elif phase == "after":
-                lines.append(
-                    f"Сегодня у собеседника было: {event.label} — уже позади; если он сам не рассказал, "
-                    "может спросить, как прошло"
-                )
+                lines.append(f"Сегодня у собеседника было: {event.label} — уже позади")
             else:
-                lines.append(
-                    f"Сегодня у собеседника: {event.label} — она помнит об этом; если он сам не заговорил, "
-                    "может спросить или поддержать к месту"
-                )
+                lines.append(f"Сегодня у собеседника: {event.label}")
         elif day == today + timedelta(days=1):
-            lines.append(
-                f"Завтра у собеседника: {event.label} — может к слову пожелать удачи или спросить, как настрой"
-            )
+            lines.append(f"Завтра у собеседника: {event.label}")
     return lines
 
 

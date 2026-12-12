@@ -237,8 +237,8 @@ def test_today_and_tomorrow_lines_for_the_reply() -> None:
         MemoryEvent(day="2026-12-11", what="защита диплома"),
     ))
     lines = event_lines(memory, TODAY)
-    assert lines[0].startswith("Сегодня у собеседника: собеседование в банке — она помнит")
-    assert lines[1].startswith("Завтра у собеседника: перелёт в Стамбул — может к слову пожелать удачи")
+    assert lines[0] == "Сегодня у собеседника: собеседование в банке"
+    assert lines[1] == "Завтра у собеседника: перелёт в Стамбул"
     assert len(lines) == 2  # пятница ещё не близко
     assert [e.what for _, e in upcoming_events(memory, date(2026, 12, 10))] == ["защита диплома"]
 

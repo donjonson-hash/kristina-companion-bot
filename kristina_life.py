@@ -449,6 +449,8 @@ async def think_over_intention(
     call_llm: CallLLM,
     biography: str,
     recent: Sequence[Mapping[str, str]],
+    *,
+    is_active: Callable[[str], bool] | None = None,
 ) -> str:
     """Исполняет одно запланированное намерение ядра: Кристина обдумывает тему.
 
@@ -458,12 +460,24 @@ async def think_over_intention(
     intention = await engine.claim_intention(scope_id)
     if intention is None:
         return ""
+    async def cancelled() -> bool:
+        if is_active and intention.kind == "topic_followup" and not is_active(intention.intention_id):
+            await engine.complete_intention(
+                scope_id, intention.intention_id, result={}, status="cancelled", reason="episode_inactive"
+            )
+            return True
+        return False
+
+    if await cancelled():
+        return ""
     summary = ""
     try:
         raw = await call_llm(thought_messages(biography, intention.topic, intention.plan, recent), 2500)
         summary = parse_thought(raw)
     except Exception:  # noqa: BLE001 — сбой LLM закрывает намерение как неудачное
         logger.exception("Thinking over intention failed for scope=%s", scope_id)
+    if await cancelled():
+        return ""
     if summary:
         await engine.complete_intention(scope_id, intention.intention_id, result={"summary": summary})
     else:
@@ -474,7 +488,7 @@ async def think_over_intention(
 
 
 def intention_line(intentions: Sequence[Any], now: datetime | None = None) -> str:
-    """Строка для блока состояния: свежая мысль Кристины о теме либо тема, к которой она хочет вернуться."""
+    """Только завершённое размышление, пока оно свежо."""
     moment = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     for item in intentions:
         topic = one_line(getattr(item, "topic", ""), 80)
@@ -489,11 +503,6 @@ def intention_line(intentions: Sequence[Any], now: datetime | None = None) -> st
                 continue
             if updated.tzinfo is None:
                 updated = updated.replace(tzinfo=timezone.utc)
-            if (moment - updated).total_seconds() / 3600.0 <= THOUGHT_FRESH_HOURS:
-                return (
-                    f"Между разговорами она думала о теме «{topic}»: {summary} "
-                    "(упомяни к слову, если ещё не говорила об этом)"
-                )
-        elif status in ("planned", "running", "planning"):
-            return f"Её зацепила тема «{topic}» — хочет к ней вернуться"
+            if 0 <= (moment - updated).total_seconds() / 3600.0 <= THOUGHT_FRESH_HOURS:
+                return f"Между разговорами она думала о теме «{topic}»: {summary}"
     return ""

@@ -94,20 +94,19 @@ _NEED_LABELS = {
 
 _PROACTIVE_NOTES = {
     "ru": {
-        "talk": "Тебе просто захотелось написать: поделись моментом своего дня или настроением.",
-        "share": "Тебе хочется поделиться своим: мыслью, наблюдением или строчкой из того, над чем работаешь.",
-        "ask": "Тебе любопытно: спроси о том, что собеседник упоминал раньше и что тебя зацепило.",
+        "talk": "Тебе захотелось побыть с собеседником.",
+        "share": "Тебе хочется поделиться чем-то своим.",
+        "ask": "Тебе любопытно, как у него складываются дела.",
     },
     "en": {
-        "talk": "You simply felt like writing: share a moment of your day or your mood.",
-        "share": "You want to share something of your own: a thought, an observation, a line you are working on.",
-        "ask": "You are curious: ask about something the user mentioned earlier that stayed with you.",
+        "talk": "You feel like spending some time together.",
+        "share": "You feel like sharing something of your own.",
+        "ask": "You are curious about how things have been going for them.",
     },
 }
 
 _HEADER = (
     "[ВНУТРЕННЕЕ СОСТОЯНИЕ КРИСТИНЫ — настроение задаёт тон, ритм и степень открытости. "
-    "Выражай его внутри выбранного поступка. "
     "Не называй состояние вслух, не упоминай "
     "числа, шкалы и технические термины, не предъявляй своё состояние собеседнику и не упрекай "
     "его за паузы, молчание или резкость]"
@@ -282,7 +281,9 @@ def _time_line(fast: Mapping[str, Any]) -> str:
     return f"Её время: {clock}, {part}"
 
 
-def _recent_thoughts_line(fast: Mapping[str, Any], current_reflection: str) -> str:
+def _recent_thoughts_line(
+    fast: Mapping[str, Any], current_reflection: str, tracked: Sequence[str] = (),
+) -> str:
     """Две предыдущие мысли Кристины — о разговорах и о своих делах; её эмоциональная память эпизодов."""
     experiences = fast.get("recent_experiences")
     if not isinstance(experiences, list):
@@ -295,7 +296,7 @@ def _recent_thoughts_line(fast: Mapping[str, Any], current_reflection: str) -> s
             continue
         thought = _clean(item.get("reflection"), 120)
         moment = _parse_dt(item.get("at"))
-        if not thought or moment is None:
+        if not thought or moment is None or any(t.startswith(thought) for t in tracked):
             continue
         hours = max(0.0, (now - moment).total_seconds() / 3600.0)
         if hours < 0.5 or (current and current.startswith(thought)):
@@ -357,6 +358,7 @@ def format_brain_context(
     counterpart_affect: str = "",
     counterpart_need: str = "",
     extra_lines: Sequence[str] = (),
+    tracked: Sequence[str] = (),
 ) -> str:
     """Собирает блок состояния для system prompt.
 
@@ -395,7 +397,7 @@ def format_brain_context(
         if tired:
             parts.append(tired)
         fast = ingest_res.get("fast_state")
-        thoughts_line = _recent_thoughts_line(fast if isinstance(fast, Mapping) else {}, reflection)
+        thoughts_line = _recent_thoughts_line(fast if isinstance(fast, Mapping) else {}, reflection, tracked)
         if thoughts_line:
             parts.append(thoughts_line)
         parts.extend(line for line in (_clean(x, 320) for x in extra_lines) if line)

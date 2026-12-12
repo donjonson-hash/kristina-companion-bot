@@ -1,81 +1,99 @@
-"""Выбор поступка, проверка источника и сборка запроса без генерации текста."""
+"""Один и тот же настоящий момент при разном прошлом. SQLite, без провайдера и сети."""
 
-from __future__ import annotations
-
-from copy import deepcopy
-from types import SimpleNamespace
+import json
+from dataclasses import replace
 
 import pytest
 
-from reply_behavior import choose_behavior, reply_messages
+from companion_appraisal import Counterpart
+from reply_behavior import ExperienceLog, reply_messages
+from sqlite_util import managed_connection
 
 
-def signals(cue="open", impulse="speak", *, need="talk", quote=""):
-    return SimpleNamespace(turn_cue=cue, impulse=impulse, need=need, recall_quote=quote)
+def state(action="keep", intensity=0.8, **fields):
+    return {"event_applied": True, "appraisal": {
+        "interest_action": action, "topic": "мастерская", "reflection": "Я всё думаю об этом месте.",
+        "intensity": intensity, "reaction": "curiosity",
+    }, **fields}
 
 
-def test_shared_pause_is_narrated_without_a_funnel_question():
-    history = [{"role": "assistant", "content": "Можно я ещё немного послушаю дождь?"}]
-    text = "Я остаюсь рядом, будем слушать вместе."
-    choice = choose_behavior(text, history, signals("quiet", "shift"), None)
-    messages = reply_messages("Биография.", history, text, choice, "Заверши вопросом!")
-    assert choice.mode == "stay"
-    assert "Заверши вопросом!" not in messages[0]["content"]
-    assert "Никакой прямой речи" in messages[0]["content"]
-    assert messages[1:] == [*history, {"role": "user", "content": text}]
+@pytest.fixture
+def log(tmp_path):
+    return ExperienceLog(str(tmp_path / "history.db"))
 
 
-def test_her_own_impulse_can_change_the_same_scene():
-    text = "У нас есть ещё час."
-    assert choose_behavior(text, [], signals(impulse="shift"), None).mode == "shift"
-    assert choose_behavior(text, [], signals(impulse="act"), None).mode == "act"
-    tired = {"fatigue": {"level": "tired"}}
-    assert choose_behavior(text, [], signals(impulse="shift"), tired).mode != "shift"
-    distant = {"dominant_modes": [{"name": "withdrawal_147", "deviation": 0.16}]}
-    gesture = signals("gesture", "act", need="closeness")
-    assert choose_behavior("Протягиваю тебе руку.", [], gesture, distant).mode == "stay"
+def add(log, source="Я закрыл мастерскую.", origin=1, intensity=0.8):
+    signals = Counterpart(source_quote=source, room=True)
+    assert log.observe(5, origin, source, log.recent(5), signals, state("open", intensity)) is None
+    return log.recent(5)[0]
 
 
-@pytest.mark.parametrize("text,signal,mode", [
-    ("Почему ты молчишь?", signals("answer", "stay"), "speak"),
-    ("¿Te quedas?", signals("gesture", "act"), "speak"),
-    ("Давай про музыку.", signals("change", "stay"), "shift"),
-    ("Мне нужно выговориться.", signals(impulse="shift", need="listen"), "speak"),
-    ("Жду твоего совета.", signals(impulse="act", need="advice"), "speak"),
-    ("Я молча слушаю ветер.", None, "stay"),
-    ("Я молча кивнул. Что дальше?", None, "speak"),
-    ("Let's sit in silence.", None, "stay"),
-    ("Не надо молчать.", None, "speak"),
-    ("Да.", None, "speak"),
-])
-def test_user_intent_can_interrupt_the_previous_rhythm(text, signal, mode):
-    history = [{"role": "assistant", "content": "Слушаю ветер."}]
-    assert choose_behavior(text, history, signal, None).mode == mode
+NOW = "У нас впереди целый вечер."
+AVAILABLE = Counterpart(source_quote=NOW, room=True)
 
 
-def test_spontaneous_memory_needs_a_source_in_this_chat():
-    history = [
-        {"role": "assistant", "content": "Во сне у меня был билет\nна паром, но я не уехала."},
-        {"role": "user", "content": "И что было потом?"},
-    ]
-    original = deepcopy(history)
-    text = "С набережной слышен гудок."
-    association = signals(impulse="recall", quote="билет на паром")
-    choice = choose_behavior(text, history, association, None)
-    assert choice.mode == "recall" and choice.source == 0
-    prompt = reply_messages("Голос Кристины.", history, text, choice)
-    assert "билет" not in prompt[0]["content"]
-    assert prompt[1]["content"].endswith(history[0]["content"])
-    assert prompt[1]["role"] == "assistant" and prompt[2] == history[1]
-    assert history == original
-    assert choose_behavior(text, [], association, None).mode != "recall"
-    other = signals(impulse="recall", quote="вместе уплыли на остров")
-    assert choose_behavior(text, history, other, None).mode != "recall"
+def test_spontaneous_return_is_personal_and_yields_to_a_specific_association(log):
+    strong = add(log)
+    quiet = add(log, "Ключ я отдал сестре.", 2, 0.6)
+    before = log.recent(5)
+    assert log.observe(5, 3, NOW, before, AVAILABLE, state()) == strong
+    linked = replace(AVAILABLE, related_quote=quiet.heard)
+    assert log.observe(5, 3, NOW, before, linked, state()) == quiet
+    assert log.observe(6, 3, NOW, before, linked, state()) is None
+    assert log.observe(5, 3, NOW, before, replace(linked, related_quote="чужой эпизод"), state()) is None
+    assert log.observe(5, 3, NOW, before, linked, state(event_applied=False)) is None
 
 
-def test_asking_for_a_memory_does_not_certify_the_premise():
-    question = "Помнишь наш поход в горы?"
-    choice = choose_behavior(question, [], signals("recall", "stay"), None)
-    assert choice.source is None
-    system = reply_messages("Текст.", [], question, choice)[0]["content"]
-    assert "не помнишь" in system and "поход" not in system
+@pytest.mark.parametrize("action", ["ignore", "resolve"])
+def test_only_an_attested_outcome_closes_the_matching_episode_after_restart(log, action):
+    first = add(log)
+    other = add(log, "Пора реставрировать верстак.", 2)
+    text = "С мастерской всё решено."
+    outcome = Counterpart(source_quote=text, related_quote=first.heard)
+    log.observe(5, 3, "Продолжай.", log.recent(5), outcome, state(action))
+    assert len(log.recent(5)) == 2
+    log.observe(5, 4, text, log.recent(5), outcome, state(action))
+    assert ExperienceLog(log.path).recent(5) == [other]
+
+
+def test_pause_exhaustion_or_another_reply_in_flight_leave_her_interest_open(log):
+    episode = add(log)
+    before = log.recent(5)
+    for observation, brain, pending in (
+        (replace(AVAILABLE, room=False), state(), False),
+        (replace(AVAILABLE, need="listen"), state(), False),
+        (AVAILABLE, state(fatigue={"level": "tired"}), False),
+        (AVAILABLE, state(dominant_modes=[{"name": "withdrawal_147", "deviation": 0.5}]), False),
+        (AVAILABLE, state(), True),
+        (None, None, False),
+    ):
+        assert log.observe(5, 2, NOW, before, observation, brain, pending=pending) is None
+    assert log.recent(5) == [episode]
+
+
+def test_explicit_reaction_to_real_action_needs_both_quotes_and_a_similar_situation(log):
+    hers = "Я отложила записную книжку."
+    his = "Когда ты отложила её, мне стало легче."
+    signals = Counterpart(source_quote=his, action_quote=hers)
+    with managed_connection(log.path) as db:
+        db.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, tg_user_id INT, role TEXT, content TEXT)")
+        for key, uid, role, text in [(1, 5, "assistant", "Я пишу."), (2, 6, "assistant", hers),
+                                     (3, 5, "user", hers), (4, 5, "assistant", hers)]:
+            db.execute("INSERT INTO messages VALUES (?,?,?,?)", (key, uid, role, text))
+    # 1 — на входе была видна другая реплика, 2 — другой чат, 3 — чужой поступок.
+    for previous in (None, 1, 2, 3):
+        log.observe(5, 9, his, [], signals, state(), seen_reply=previous)
+    log.observe(5, 9, "Понятно.", [], signals, state(), seen_reply=4)
+    assert not log.recent(5)
+    log.observe(5, 10, his, [], signals, state(), seen_reply=4)
+    log.observe(5, 10, his, [], signals, state(), seen_reply=4)
+    before = log.recent(5)
+    assert len(before) == 1
+    assert log.observe(5, 11, NOW, before, AVAILABLE, state()) is None
+    linked = replace(AVAILABLE, related_quote=his, room=False, need="listen")
+    focus = log.observe(5, 12, NOW, before, linked, state())
+    assert focus and focus.own_action == hers and focus.heard == his
+    messages = reply_messages("Голос Кристины.", [], NOW, focus)
+    assert messages[0] == {"role": "system", "content": "Голос Кристины."}
+    assert messages[1]["role"] == "user" and json.loads(messages[1]["content"])["Память Кристины"]["До этого я"] == hers
+    assert messages[-1] == {"role": "user", "content": NOW}

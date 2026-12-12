@@ -97,14 +97,17 @@ def test_a_conversation_turn_reaches_the_cloud_brain_with_her_own_appraisal() ->
     async def run() -> None:
         from unittest.mock import AsyncMock
 
-        async with cloud_brain({**LISBON, "turn_cue": "open", "impulse": "act"}) as brain:
+        async with cloud_brain({**LISBON, "source_quote": "переехать в Лиссабон"}) as brain:
             llm = brain.appraiser.llm
             llm.complete = AsyncMock(wraps=llm.complete)
             summary = "Вместе выбирали район у воды."
             res, counterpart = await brain.ingest_turn(SCOPE, "tg:1", "Хочу переехать в Лиссабон",
-                                                       state_lines=["в хорошем настроении"], summary=summary)
+                                                       state_lines=["в хорошем настроении"], summary=summary,
+                                                       episodes=[{"Тогда собеседник": "дом у причала"}])
             assert summary in llm.complete.await_args.args[0][1]["content"]
-            assert counterpart is not None and counterpart.impulse == "act"
+            assert "дом у причала" in llm.complete.await_args.args[0][1]["content"]
+            assert counterpart is not None and counterpart.source_quote == "переехать в Лиссабон"
+            assert res["appraisal"]["interest_action"] == "open"
             assert res["event_applied"] is True and res["scheduled_intention_id"]
             assert counterpart is not None and counterpart.affect == "мечтательный"
             assert (await brain.get_world_context(scope_id=SCOPE))["counterparty_timezone"] == "Europe/Lisbon"
