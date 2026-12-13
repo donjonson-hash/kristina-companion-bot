@@ -65,7 +65,7 @@ from long_memory import (
 from sqlite_util import managed_connection
 from reply_behavior import Episode, ExperienceLog, Receipt, reply_messages
 from reply_pacing import DeliveryQueue, paced_delay_seconds, type_for
-from voice_intonation import build_spoken_text, voice_tag_for
+from voice_intonation import build_spoken_text, spoken_text, voice_tag_for
 from kristina_life import (
     advance_draft,
     current_draft_line,
@@ -507,7 +507,7 @@ async def _state_lines_for_appraisal(scope_id: str) -> list[str]:
 
 async def synthesize_voice_bytes(text: str, voice_tag: str = "") -> bytes | None:
     """Озвучивает ответ. voice_tag — тег интонации из voice_intonation (для моделей с Audio Tags)."""
-    clean_text = text.replace("*", "").replace("_", "").replace(" — ", "... ").strip()[:900]
+    clean_text = spoken_text(text).replace("*", "").replace("_", "").replace(" — ", "... ").strip()[:900]
     if not clean_text:
         return None
 
@@ -516,14 +516,14 @@ async def synthesize_voice_bytes(text: str, voice_tag: str = "") -> bytes | None
             url = f"{ELEVENLABS_BASE_URL}/v1/text-to-speech/{ELEVENLABS_VOICE_ID}?output_format=mp3_44100_128"
             # eleven_v3 uses discrete stability (0.0 Creative, 0.5 Natural, 1.0 Robust) + emotion tags
             is_v3 = "v3" in ELEVENLABS_MODEL_ID.lower()
-            spoken_text = build_spoken_text(clean_text, voice_tag, ELEVENLABS_MODEL_ID)
+            tts_text = build_spoken_text(clean_text, voice_tag, ELEVENLABS_MODEL_ID)
             voice_settings = (
                 {"stability": 0.0}
                 if is_v3
                 else {"stability": 0.28, "similarity_boost": 0.80, "style": 0.60, "speed": 0.88, "use_speaker_boost": True}
             )
             payload = {
-                "text": spoken_text,
+                "text": tts_text,
                 "model_id": ELEVENLABS_MODEL_ID,
                 "voice_settings": voice_settings,
                 **({"language_code": "ru"} if is_v3 else {}),

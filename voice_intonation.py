@@ -10,11 +10,15 @@
 2. VOICE_TAGS переводит настроение в тег. Палитра собрана в одном месте: когда голос
    Кристины будет выбран, теги стоит подогнать под его характер — логику трогать не нужно.
 
+Здесь же — spoken_text(): из ответа озвучивается только речь героини, ремарки действий
+не читаются вслух (они и так видны в текстовом сообщении).
+
 Модуль не зависит от Telegram и от сети.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -128,3 +132,24 @@ def build_spoken_text(clean_text: str, tag: str, model_id: str) -> str:
     if not supports_audio_tags(model_id):
         return clean_text
     return f"{tag or VOICE_TAGS['neutral']} {clean_text}"
+
+
+_QUOTE_RE = re.compile(r"«([^»]+)»")
+# Разделитель — тире только после пунктуации: тире внутри речи («Кофе — это святое»)
+# не режет, а отделяет ремарки («реплика, — говорю я. — Реплика»).
+_DASH_SPLIT = re.compile(r"(?<=[,.!?…])\s+[—–]\s+")
+
+
+def spoken_text(text: str) -> str:
+    """Только речь героини для озвучки: из «…» убираются ремарки действий.
+
+    Внутри кавычек реплика и ремарка чередуются через тире после пунктуации:
+    речь, ремарка, речь… — остаётся речь (нечётные куски). Текст без кавычек
+    уходит как есть (проза речи и так принадлежит героине).
+    """
+    spans = _QUOTE_RE.findall(text)
+    parts: list[str] = []
+    for span in spans:
+        segments = [s.strip() for s in _DASH_SPLIT.split(span) if s.strip()]
+        parts.extend(segments[::2])
+    return " ".join(parts) if parts else text
