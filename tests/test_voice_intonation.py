@@ -5,6 +5,8 @@
 
 import asyncio
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -26,6 +28,7 @@ from brain_context import axis_baseline  # noqa: E402
 from voice_intonation import (  # noqa: E402
     VOICE_TAGS,
     build_spoken_text,
+    slow_down_audio,
     spoken_text,
     supports_audio_tags,
     voice_mood,
@@ -161,3 +164,44 @@ def test_spoken_text_passes_prose_through_and_keeps_only_quoted_spans() -> None:
         "Мне снился лаунж — не тот шумный, а угловой."  # проза без кавычек — целиком
     mixed = "Я улыбаюсь и жду. «Доброе утро! — киваю я. — Кофе есть.» И снова молчу."
     assert spoken_text(mixed) == "Доброе утро! Кофе есть."  # вне кавычек — не речь
+
+
+# ---------- замедление темпа ----------
+
+def test_slow_down_audio_passes_original_through_without_processing() -> None:
+    assert slow_down_audio(b"ID3data", 1.0) == b"ID3data"  # темп 1.0 — без ffmpeg
+    assert slow_down_audio(b"", 0.9) == b""
+
+
+def test_slow_down_audio_keeps_original_when_processing_fails(monkeypatch: Any) -> None:
+    # сбой ffmpeg (нет бинарника, ошибка) не должен ломать голос — возвращается оригинал
+    def boom(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("no ffmpeg")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert slow_down_audio(b"ID3data", 0.5) == b"ID3data"
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+                    reason="ffmpeg/ffprobe не установлены")
+def test_slow_down_audio_really_slows_the_clip() -> None:
+    src = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i",
+         "sine=frequency=440:duration=2", "-f", "mp3", "pipe:1"],
+        capture_output=True, check=True,
+    ).stdout
+
+    def duration(data: bytes) -> float:
+        with tempfile.NamedTemporaryFile(suffix=".mp3") as f:
+            f.write(data)
+            f.flush()
+            proc = subprocess.run(
+                ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=nw=1:nk=1", f.name],
+                capture_output=True, check=True,
+            )
+        return float(proc.stdout)
+
+    out = slow_down_audio(src, 0.5)
+    assert out and out != src
+    assert duration(out) > duration(src) * 1.5  # atempo=0.5 → клип примерно вдвое дольше
