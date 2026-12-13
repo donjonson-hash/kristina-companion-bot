@@ -2,7 +2,8 @@
 
 В промпт отвечающей модели попадают только последние HISTORY_MAX_TURNS сообщений. Здесь
 хранится то, что из окна уже ушло: короткие факты о человеке и сводка того, как идут
-разговоры. Память обновляется одним LLM-вызовом, когда накопилось достаточно новых
+разговоры, плюс текущая сцена их общей истории (где они сейчас находятся). Память
+обновляется одним LLM-вызовом, когда накопилось достаточно новых
 сообщений, и выполняется в фоне — на скорость ответа не влияет.
 
 Отдельно хранятся важные даты собеседника (экзамен, день рождения, поездка): модель
@@ -35,6 +36,7 @@ logger = logging.getLogger("kristina_companion.memory")
 MAX_FACTS = 15
 FACT_MAX_CHARS = 140
 SUMMARY_MAX_CHARS = 500
+SCENE_MAX_CHARS = 240
 CHARS_PER_MESSAGE = 600
 MAX_EVENTS = 10
 EVENT_MAX_CHARS = 80
@@ -67,6 +69,11 @@ MEMORY_SYSTEM_PROMPT = (
     f"- facts — до {MAX_FACTS} коротких фактов о собеседнике: как его зовут, где живёт, чем занимается, "
     "близкие, вкусы, планы, важные события, договорённости с Кристиной. Один факт — одна короткая фраза.\n"
     "- summary — 2–4 предложения о том, как развиваются их разговоры: общие темы, шутки, что между ними было.\n"
+    f"- scene — 1–2 предложения о том, где сейчас находятся Кристина и собеседник в их общей "
+    "художественной истории: локация, обстановка, что вокруг. Это состояние сцены, а не тема "
+    "разговора. Сны и фантазии сцену не меняют. Сцена меняется только при явной смене места "
+    "действия; если новых сообщений для этого нет — сохраняй прежнее значение дословно. "
+    "Если прежней сцены нет и из сообщений она неясна — пустая строка.\n"
     f"- events — до {MAX_EVENTS} предстоящих событий собеседника с конкретной датой: экзамен, собеседование, "
     "день рождения, поездка, важная встреча. Каждое — объект {\"date\": \"ГГГГ-ММ-ДД\", \"time\": "
     "\"ЧЧ:ММ или null\", \"what\": "
@@ -111,10 +118,11 @@ class LongMemory:
     summary: str = ""
     covered_message_id: int = 0
     events: tuple[MemoryEvent, ...] = ()
+    scene: str = ""
 
     @property
     def is_empty(self) -> bool:
-        return not self.facts and not self.summary and not self.events
+        return not self.facts and not self.summary and not self.events and not self.scene
 
 
 def has_date_cue(text: str) -> bool:
@@ -225,14 +233,17 @@ class LongMemoryStore:
                     summary TEXT NOT NULL DEFAULT '',
                     covered_message_id INTEGER NOT NULL DEFAULT 0,
                     updated_at TEXT NOT NULL,
-                    events TEXT NOT NULL DEFAULT '[]'
+                    events TEXT NOT NULL DEFAULT '[]',
+                    scene TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
-            # Миграция: таблица из прошлой версии создана без колонки events.
+            # Миграция: таблица прошлой версии без колонок events / scene.
             columns = {row[1] for row in conn.execute("PRAGMA table_info(user_memory)")}
             if "events" not in columns:
                 conn.execute("ALTER TABLE user_memory ADD COLUMN events TEXT NOT NULL DEFAULT '[]'")
+            if "scene" not in columns:
+                conn.execute("ALTER TABLE user_memory ADD COLUMN scene TEXT NOT NULL DEFAULT ''")
 
     def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
         return managed_connection(
@@ -242,7 +253,7 @@ class LongMemoryStore:
     def get(self, tg_user_id: int) -> LongMemory:
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT facts, summary, covered_message_id, events FROM user_memory WHERE tg_user_id = ?",
+                "SELECT facts, summary, covered_message_id, events, scene FROM user_memory WHERE tg_user_id = ?",
                 (tg_user_id,),
             ).fetchone()
         if not row:
@@ -256,6 +267,7 @@ class LongMemoryStore:
             summary=str(row["summary"]),
             covered_message_id=int(row["covered_message_id"]),
             events=_events_from_json(row["events"]),
+            scene=str(row["scene"] or ""),
         )
 
     def generation(self, tg_user_id: int) -> int:
@@ -269,15 +281,15 @@ class LongMemoryStore:
             if expected_generation is not None and self._generation.get(tg_user_id, 0) != expected_generation:
                 return False
             conn.execute(
-                "INSERT INTO user_memory (tg_user_id, facts, summary, covered_message_id, updated_at, events) "
-                "VALUES (?, ?, ?, ?, ?, ?) "
+                "INSERT INTO user_memory (tg_user_id, facts, summary, covered_message_id, updated_at, events, scene) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(tg_user_id) DO UPDATE SET facts = excluded.facts, summary = excluded.summary, "
                 "covered_message_id = excluded.covered_message_id, updated_at = excluded.updated_at, "
-                "events = excluded.events",
+                "events = excluded.events, scene = excluded.scene",
                 (tg_user_id, json.dumps(list(memory.facts), ensure_ascii=False), memory.summary,
                  memory.covered_message_id, now,
                  json.dumps([{"day": e.day, "what": e.what, "time": e.time} for e in memory.events],
-                            ensure_ascii=False)),
+                            ensure_ascii=False), memory.scene),
             )
         return True
 
@@ -308,6 +320,7 @@ def memory_update_messages(
         {
             "facts": list(memory.facts),
             "summary": memory.summary,
+            "scene": memory.scene,
             "events": [{"date": e.day, "time": e.time or None, "what": e.what} for e in memory.events],
         },
         ensure_ascii=False,
@@ -367,6 +380,7 @@ def parse_memory_update(
         if len(facts) == MAX_FACTS:
             break
     summary = one_line(data.get("summary"), SUMMARY_MAX_CHARS) or previous.summary
+    scene = one_line(data.get("scene"), SCENE_MAX_CHARS) or previous.scene
     if not facts:
         # модель вернула пустой список: прежние факты не теряем
         facts = list(previous.facts)
@@ -375,10 +389,11 @@ def parse_memory_update(
     if not events:
         # ключа нет или список пуст: прежние ещё не прошедшие события не теряем
         events = [e for e in previous.events if (_parse_day(e.day) or day) >= day]
-    if not facts and not summary and not events:
+    if not facts and not summary and not events and not scene:
         return None
     return LongMemory(
-        facts=tuple(facts), summary=summary, covered_message_id=covered_message_id, events=tuple(events)
+        facts=tuple(facts), summary=summary, covered_message_id=covered_message_id, events=tuple(events),
+        scene=scene,
     )
 
 
@@ -386,9 +401,12 @@ def memory_block(memory: LongMemory, today: date | None = None) -> str:
     """Блок system prompt с памятью о собеседнике; пустая строка, если памяти ещё нет."""
     day = today or datetime.now(timezone.utc).date()
     upcoming = upcoming_events(memory, day)
-    if not memory.facts and not memory.summary and not upcoming:
+    if not memory.facts and not memory.summary and not memory.scene and not upcoming:
         return ""
-    lines = [f"- {fact}" for fact in memory.facts]
+    lines = []
+    if memory.scene:
+        lines.append(f"- Где они сейчас в их общей истории: {memory.scene}")
+    lines.extend(f"- {fact}" for fact in memory.facts)
     if memory.summary:
         lines.append(f"- Как идут разговоры: {memory.summary}")
     if upcoming:

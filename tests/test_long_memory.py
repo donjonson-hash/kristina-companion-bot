@@ -320,3 +320,50 @@ def test_events_of_one_day_are_ordered_by_time() -> None:
                                 MemoryEvent(day="2026-12-08", what="без времени"),
                                 MemoryEvent(day="2026-12-08", what="поезд", time="09:00")))
     assert [e.what for _, e in upcoming_events(memory, TODAY)] == ["поезд", "ужин", "без времени"]
+
+
+# ---------- сцена общей истории ----------
+
+def test_scene_survives_refresh_and_moves_only_on_explicit_change() -> None:
+    previous = LongMemory(facts=("Зовут Антон",), scene="Шатёр в оазисе посреди пустыни.")
+    # модель промолчала про сцену или прислала пустую — прежняя сохраняется дословно
+    for raw in ({"facts": ["Зовут Антон"]}, {"facts": ["Зовут Антон"], "scene": ""}):
+        updated = parse_memory_update(json.dumps(raw, ensure_ascii=False), previous, 30, today=TODAY)
+        assert updated is not None and updated.scene == "Шатёр в оазисе посреди пустыни."
+    # явная смена места действия — принимается
+    moved = parse_memory_update(
+        json.dumps({"facts": ["Зовут Антон"], "scene": "Вокзал, перрон, дождь."}, ensure_ascii=False),
+        previous, 30, today=TODAY,
+    )
+    assert moved is not None and moved.scene == "Вокзал, перрон, дождь."
+
+
+def test_scene_is_injected_into_reply_prompt_and_refresh_request() -> None:
+    memory = LongMemory(facts=("Зовут Антон",), scene="Шатёр в оазисе посреди пустыни.")
+    block = memory_block(memory, TODAY)
+    assert "- Где они сейчас в их общей истории: Шатёр в оазисе посреди пустыни." in block
+    assert block.index("Где они сейчас") < block.index("Зовут Антон")  # сцена — перед фактами
+    system, user = (m["content"] for m in memory_update_messages(memory, [(1, "user", "привет")], TODAY))
+    assert '"scene": "Шатёр в оазисе посреди пустыни."' in user
+    assert "scene" in system and "Сны и фантазии сцену не меняют" in system
+    # сцена живёт и без фактов
+    assert "Шатёр" in memory_block(LongMemory(scene="Шатёр в оазисе."), TODAY)
+
+
+def test_scene_survives_storage_and_old_table_is_migrated() -> None:
+    import sqlite3
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / "history.db")
+        # таблица прошлой версии — без колонки scene, с уже сохранённой памятью
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TABLE user_memory (tg_user_id INTEGER PRIMARY KEY, facts TEXT NOT NULL DEFAULT '[]', "
+                         "summary TEXT NOT NULL DEFAULT '', covered_message_id INTEGER NOT NULL DEFAULT 0, "
+                         "updated_at TEXT NOT NULL, events TEXT NOT NULL DEFAULT '[]')")
+            conn.execute("INSERT INTO user_memory VALUES (5, '[]', 'Сводка.', 12, '2026-12-01', '[]')")
+        store = LongMemoryStore(db)
+        assert store.get(5).scene == ""  # миграция добавила колонку
+        with_scene = LongMemory(facts=("Зовут Антон",), summary="Сводка.", covered_message_id=13,
+                                scene="Шатёр в оазисе посреди пустыни.")
+        store.save(5, with_scene)
+        assert LongMemoryStore(db).get(5) == with_scene  # повторная миграция безопасна
