@@ -26,6 +26,7 @@ from brain_context import axis_baseline  # noqa: E402
 from voice_intonation import (  # noqa: E402
     VOICE_TAGS,
     build_spoken_text,
+    spoken_text,
     supports_audio_tags,
     voice_mood,
     voice_tag,
@@ -132,3 +133,31 @@ def test_tag_is_added_only_for_models_that_read_audio_tags() -> None:
     assert build_spoken_text("Привет.", "[playful]", "eleven_v3") == "[playful] Привет."
     assert build_spoken_text("Привет.", "", "eleven_v3") == "[warmly] Привет."  # запасной ответ без состояния
     assert build_spoken_text("Привет.", "[playful]", "eleven_multilingual_v2") == "Привет."  # тег не читается вслух
+
+
+# ---------- озвучивается только речь ----------
+
+def test_spoken_text_keeps_dialogue_and_drops_stage_directions() -> None:
+    reply = ("«Ну наконец-то, — я устраиваюсь в кресле поудобнее, поджав ноги, и чашка у меня "
+             "в руках уже почти пустая. — Я как раз думала об этом все полчаса, пока ты спал. "
+             "И, представь, придумала не так уж мало.»")
+    spoken = spoken_text(reply)
+    assert spoken.startswith("Ну наконец-то,")
+    assert "Я как раз думала об этом все полчаса" in spoken
+    assert "устраиваюсь в кресле" not in spoken
+
+
+def test_spoken_text_keeps_em_dash_inside_speech() -> None:
+    reply = ("«Кофе — это святое, — соглашаюсь я и киваю на твою чашку. — Только предупреждаю: "
+             "это не Юсеф.»")
+    spoken = spoken_text(reply)
+    assert "Кофе — это святое" in spoken  # тире внутри речи не режет реплику
+    assert "соглашаюсь я" not in spoken
+    assert "Только предупреждаю" in spoken
+
+
+def test_spoken_text_passes_prose_through_and_keeps_only_quoted_spans() -> None:
+    assert spoken_text("Мне снился лаунж — не тот шумный, а угловой.") == \
+        "Мне снился лаунж — не тот шумный, а угловой."  # проза без кавычек — целиком
+    mixed = "Я улыбаюсь и жду. «Доброе утро! — киваю я. — Кофе есть.» И снова молчу."
+    assert spoken_text(mixed) == "Доброе утро! Кофе есть."  # вне кавычек — не речь
