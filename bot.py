@@ -525,7 +525,8 @@ async def synthesize_voice_bytes(text: str, voice_tag: str = "") -> bytes | None
             voice_settings = (
                 {"stability": 0.0}
                 if is_v3
-                else {"stability": 0.28, "similarity_boost": 0.80, "style": 0.60, "speed": 0.88, "use_speaker_boost": True}
+                # Утверждённый вариант D (2026-12-13): v2 + выразительные настройки.
+                else {"stability": 0.20, "similarity_boost": 0.80, "style": 0.75, "speed": 0.92, "use_speaker_boost": True}
             )
             payload = {
                 "text": tts_text,
