@@ -65,7 +65,7 @@ from long_memory import (
 from sqlite_util import managed_connection
 from reply_behavior import Episode, ExperienceLog, Receipt, reply_messages
 from reply_pacing import DeliveryQueue, paced_delay_seconds, type_for
-from voice_intonation import build_spoken_text, spoken_text, voice_tag_for
+from voice_intonation import build_spoken_text, slow_down_audio, spoken_text, voice_tag_for
 from kristina_life import (
     advance_draft,
     current_draft_line,
@@ -113,6 +113,11 @@ CHAT_HISTORY_DB = os.getenv("COMPANION_HISTORY_DB", str(DATA_DIR / "companion_hi
 DREAM_DIARY_DB = os.getenv("COMPANION_DREAMS_DB", str(DATA_DIR / "companion_dreams.db"))
 TTS_FEATURE_ENABLED = os.getenv("TTS_FEATURE_ENABLED", "0") == "1"
 TTS_VOICE = os.getenv("COMPANION_TTS_VOICE", "ru-RU-SvetlanaNeural")
+# Темп озвучки: <1.0 — медленнее (ffmpeg atempo, высота голоса не меняется).
+try:
+    TTS_TEMPO = min(max(float(os.getenv("TTS_TEMPO", "1.0")), 0.5), 2.0)
+except ValueError:
+    TTS_TEMPO = 1.0
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "EXAVITQu4vr4xnSDxMaL")
 ELEVENLABS_MODEL_ID = os.getenv("ELEVENLABS_MODEL_ID", "eleven_v3")
@@ -543,7 +548,7 @@ async def synthesize_voice_bytes(text: str, voice_tag: str = "") -> bytes | None
                 if "audio" not in ct and "ogg" not in ct and "octet-stream" not in ct:
                     raise RuntimeError(f"Unexpected ElevenLabs content-type={ct} url={resp.url}")
                 logger.info("ElevenLabs OK: %d bytes (%s)", len(resp.content), ct)
-                return resp.content
+                return slow_down_audio(resp.content, TTS_TEMPO)
         except Exception:
             logger.exception("ElevenLabs TTS failed, falling back to edge-tts")
 
@@ -558,7 +563,7 @@ async def synthesize_voice_bytes(text: str, voice_tag: str = "") -> bytes | None
     try:
         communicate = edge_tts.Communicate(clean_text, TTS_VOICE)
         await communicate.save(str(tmp_path))
-        return tmp_path.read_bytes()
+        return slow_down_audio(tmp_path.read_bytes(), TTS_TEMPO)
     except Exception:
         logger.exception("edge-tts synthesis failed")
         return None

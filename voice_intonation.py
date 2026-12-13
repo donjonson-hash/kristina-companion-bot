@@ -18,11 +18,15 @@
 
 from __future__ import annotations
 
+import logging
 import re
+import subprocess
 from collections.abc import Mapping
 from typing import Any
 
 from brain_context import axis_deviations, distance_active
+
+logger = logging.getLogger("kristina_companion.voice")
 
 # Настроение → тег. Несколько подсказок в одних скобках через запятую модель читает вместе.
 # Теги — обычные слова, а не закрытый список: их можно заменять своими.
@@ -153,3 +157,23 @@ def spoken_text(text: str) -> str:
         segments = [s.strip() for s in _DASH_SPLIT.split(span) if s.strip()]
         parts.extend(segments[::2])
     return " ".join(parts) if parts else text
+
+
+def slow_down_audio(audio: bytes, tempo: float) -> bytes:
+    """Замедляет аудио без изменения высоты голоса (ffmpeg atempo).
+
+    tempo < 1.0 — медленнее (0.9 = 90% скорости). Без ffmpeg или при сбое
+    возвращается оригинал: голос не должен ломаться из-за обработки.
+    """
+    if not audio or tempo >= 0.999:
+        return audio
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0",
+             "-filter:a", f"atempo={tempo:.3f}", "-f", "mp3", "pipe:1"],
+            input=audio, capture_output=True, timeout=30, check=True,
+        )
+    except Exception:
+        logger.warning("Tempo slowdown failed; keeping original audio", exc_info=True)
+        return audio
+    return proc.stdout or audio
