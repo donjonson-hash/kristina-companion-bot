@@ -367,3 +367,115 @@ def test_scene_survives_storage_and_old_table_is_migrated() -> None:
                                 scene="Шатёр в оазисе посреди пустыни.")
         store.save(5, with_scene)
         assert LongMemoryStore(db).get(5) == with_scene  # повторная миграция безопасна
+
+
+# ---------- ключевые события общей истории (story_events) ----------
+
+from long_memory import StoryEvent  # noqa: E402
+
+SHELTER = StoryEvent(what="Они нашли шатёр посреди пустыни и остались в нём.", keep=True)
+PROMISE = StoryEvent(what="Он обещал не уезжать до полнолуния.", keep=True)
+TEA = StoryEvent(what="Он сварил чай на костре.", keep=False)
+
+
+def test_story_events_survive_refresh_when_the_model_silences() -> None:
+    previous = LongMemory(facts=("Зовут Антон",), story_events=(SHELTER, PROMISE, TEA))
+    # модель промолчала про события или прислала пустой список — прежние сохраняются целиком
+    for raw in ({"facts": ["Зовут Антон"]}, {"facts": ["Зовут Антон"], "story_events": []}):
+        updated = parse_memory_update(json.dumps(raw, ensure_ascii=False), previous, 30, today=TODAY)
+        assert updated is not None and updated.story_events == (SHELTER, PROMISE, TEA)
+    # вернула часть списка без опорных — опорные восстанавливаются, неопорные уходят
+    partial = parse_memory_update(json.dumps(
+        {"facts": ["Зовут Антон"], "story_events": [{"what": "Они увидели верблюдов.", "keep": False}]},
+        ensure_ascii=False), previous, 30, today=TODAY)
+    assert partial is not None
+    assert partial.story_events == (SHELTER, PROMISE, StoryEvent(what="Они увидели верблюдов."))
+
+
+def test_story_events_merge_old_and_new_in_order() -> None:
+    raw = json.dumps({"facts": ["Зовут Антон"], "story_events": [
+        {"what": "Они поссорились из-за карты.", "keep": True},
+        {"what": "Она принесла воды.", "keep": False},
+    ]}, ensure_ascii=False)
+    updated = parse_memory_update(raw, LongMemory(story_events=(SHELTER,)), 30, today=TODAY)
+    assert updated is not None
+    assert updated.story_events == (SHELTER, StoryEvent(what="Они поссорились из-за карты.", keep=True),
+                                    StoryEvent(what="Она принесла воды."))
+    assert all("\n" not in e.what and len(e.what) <= 120 for e in updated.story_events)
+    assert len(parse_memory_update(json.dumps({"facts": [], "story_events": [
+        {"what": f"событие {i}", "keep": i % 2 == 0} for i in range(40)]}, ensure_ascii=False),
+        LongMemory(), 7).story_events) == 20  # потолок
+
+
+def test_keep_story_events_survive_overflow_trim() -> None:
+    kept = tuple(StoryEvent(what=f"опорное {i}", keep=True) for i in range(18))
+    raw = json.dumps({"facts": ["Зовут Антон"], "story_events": [
+        {"what": f"мелочь {i}", "keep": False} for i in range(10)]}, ensure_ascii=False)
+    updated = parse_memory_update(raw, LongMemory(story_events=kept), 30, today=TODAY)
+    assert updated is not None and len(updated.story_events) == 20
+    assert updated.story_events[:18] == kept  # опорные целы, мелочь урезана
+
+
+def test_non_keep_story_events_trim_oldest_first() -> None:
+    # модель вернула больше потолка: режутся самые старые неопорные, опорное в начале цело
+    items = [{"what": "опорное в начале", "keep": True}] + [
+        {"what": f"мелочь {i}", "keep": False} for i in range(21)]
+    raw = json.dumps({"facts": ["Зовут Антон"], "story_events": items}, ensure_ascii=False)
+    updated = parse_memory_update(raw, LongMemory(), 30, today=TODAY)
+    assert updated is not None and len(updated.story_events) == 20
+    assert updated.story_events[0] == StoryEvent(what="опорное в начале", keep=True)
+    whats = [e.what for e in updated.story_events]
+    assert "мелочь 0" not in whats and "мелочь 1" not in whats  # старые ушли первыми
+    assert "мелочь 2" in whats and "мелочь 20" in whats
+    # прежние неопорные события, пропущенные моделью, курируются ею и не восстанавливаются
+    previous = LongMemory(story_events=(StoryEvent(what="старая мелочь"),))
+    kept = parse_memory_update(json.dumps({"facts": ["Зовут Антон"], "story_events": [
+        {"what": "свежая мелочь", "keep": False}]}, ensure_ascii=False), previous, 30, today=TODAY)
+    assert kept is not None and kept.story_events == (StoryEvent(what="свежая мелочь"),)
+
+
+def test_explicit_drop_replaces_a_story_event() -> None:
+    previous = LongMemory(story_events=(SHELTER, PROMISE))
+    raw = json.dumps({"facts": ["Зовут Антон"], "story_events": [
+        {"what": "Они покинули шатёр и ушли к морю.", "keep": True}],
+        "story_dropped": [SHELTER.what]}, ensure_ascii=False)
+    updated = parse_memory_update(raw, previous, 30, today=TODAY)
+    assert updated is not None
+    assert updated.story_events == (PROMISE, StoryEvent(what="Они покинули шатёр и ушли к морю.", keep=True))
+    # без story_dropped прежнее опорное событие не исчезает молча
+    silent = parse_memory_update(json.dumps({"facts": ["Зовут Антон"], "story_events": [
+        {"what": "Они покинули шатёр и ушли к морю.", "keep": True}]}, ensure_ascii=False),
+        previous, 30, today=TODAY)
+    assert silent is not None and SHELTER in silent.story_events
+
+
+def test_story_events_are_injected_after_scene_and_before_facts() -> None:
+    memory = LongMemory(facts=("Зовут Антон",), scene="Шатёр в оазисе посреди пустыни.",
+                        story_events=(SHELTER, PROMISE))
+    block = memory_block(memory, TODAY)
+    assert "- Что между ними было (ключевые события их общей истории):" in block
+    assert "  — " + SHELTER.what in block
+    assert block.index("Где они сейчас") < block.index("Что между ними было") < block.index("Зовут Антон")
+    assert "Что между ними было" not in memory_block(LongMemory(facts=("Зовут Антон",)), TODAY)
+    system, user = (m["content"] for m in memory_update_messages(memory, [(1, "user", "привет")], TODAY))
+    assert '"what": "Они нашли шатёр посреди пустыни и остались в нём."' in user
+    assert "story_events" in system and "story_dropped" in system
+
+
+def test_story_events_survive_storage_and_old_table_is_migrated() -> None:
+    import sqlite3
+    with tempfile.TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / "history.db")
+        # таблица прошлой версии — без колонки story_events, с уже сохранённой памятью
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TABLE user_memory (tg_user_id INTEGER PRIMARY KEY, facts TEXT NOT NULL DEFAULT '[]', "
+                         "summary TEXT NOT NULL DEFAULT '', covered_message_id INTEGER NOT NULL DEFAULT 0, "
+                         "updated_at TEXT NOT NULL, events TEXT NOT NULL DEFAULT '[]', "
+                         "scene TEXT NOT NULL DEFAULT '')")
+            conn.execute("INSERT INTO user_memory VALUES (5, '[]', 'Сводка.', 12, '2026-12-01', '[]', 'Шатёр.')")
+        store = LongMemoryStore(db)
+        assert store.get(5).story_events == ()  # миграция добавила колонку
+        with_story = LongMemory(summary="Сводка.", covered_message_id=13, scene="Шатёр.",
+                                story_events=(SHELTER, PROMISE))
+        store.save(5, with_story)
+        assert LongMemoryStore(db).get(5) == with_story  # повторная миграция безопасна
