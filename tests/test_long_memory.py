@@ -479,3 +479,20 @@ def test_story_events_survive_storage_and_old_table_is_migrated() -> None:
                                 story_events=(SHELTER, PROMISE))
         store.save(5, with_story)
         assert LongMemoryStore(db).get(5) == with_story  # повторная миграция безопасна
+
+
+# ---------- сводка: конкретика вместо шаблона ----------
+
+def test_summary_prompt_forbids_template_phrases_and_restatement() -> None:
+    system = memory_update_messages(LongMemory(), [(1, "user", "привет")], TODAY)[0]["content"]
+    # шаблонные фразы названы дефектом и запрещены
+    assert "углубляют чувства" in system and "дефект пустой сводки" in system
+    # требуется конкретика, а не общие слова
+    assert "Пиши конкретикой: имена, места, факты" in system
+    # сводка не пересказывает сцену и события — они уже записаны отдельно
+    assert "Не пересказывай сцену и story_events" in system
+    # конкретика прежней сводки сохраняется, пока не опровергнута
+    assert "Сохраняй конкретику прежней сводки" in system
+    # сны помечаются как сны, причины событий живут в story_events
+    assert "помечай сны и фантазии как сны" in system
+    assert "формулируй событие с причиной" in system
