@@ -23,7 +23,7 @@ import sqlite3
 import re
 import threading
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from contextlib import AbstractContextManager
@@ -31,6 +31,7 @@ from contextlib import AbstractContextManager
 from sqlite_util import managed_connection
 
 from llm_json import excerpt, extract_json_object, one_line
+from scene_continuity import SceneContinuity
 
 logger = logging.getLogger("kristina_companion.memory")
 
@@ -78,7 +79,9 @@ MEMORY_SYSTEM_PROMPT = (
     "её не опровергают.\n"
     f"- scene — 1–2 предложения о том, где сейчас находятся Кристина и собеседник в их общей "
     "художественной истории: локация, обстановка, что вокруг. Это состояние сцены, а не тема "
-    "разговора. Сны и фантазии сцену не меняют. Сцена меняется только при явной смене места "
+    "разговора. Сны и фантазии сцену не меняют. Уточнения собеседника (confirmed) приоритетны "
+    "перед догадками и биографией. Когда в confirmed есть «место сейчас», начни scene с его "
+    "дословного значения и точки. Сцена меняется только при явной смене места "
     "действия; если новых сообщений для этого нет — сохраняй прежнее значение дословно. "
     "Если прежней сцены нет и из сообщений она неясна — пустая строка.\n"
     f"- story_events — до {MAX_STORY_EVENTS} ключевых событий их общей художественной истории: повороты "
@@ -149,11 +152,24 @@ class LongMemory:
     events: tuple[MemoryEvent, ...] = ()
     scene: str = ""
     story_events: tuple[StoryEvent, ...] = ()
+    continuity: SceneContinuity = SceneContinuity()
 
     @property
     def is_empty(self) -> bool:
         return (not self.facts and not self.summary and not self.events and not self.scene
-                and not self.story_events)
+                and not self.story_events and not self.continuity.facts())
+
+
+def apply_scene_updates(memory: LongMemory, new_messages: Sequence[Sequence[Any]]) -> LongMemory:
+    """Уточнения видны сразу, даже до фоновой свёртки. Её курсор здесь не сдвигается."""
+    state = memory.continuity
+    for message_id, role, text, *_ in new_messages:
+        if message_id > memory.covered_message_id:
+            state = state.observe(message_id, role, text)
+    if state == memory.continuity:
+        return memory
+    scene = memory.scene if state.place == memory.continuity.place else ""
+    return replace(memory, continuity=state, scene=scene)
 
 
 def has_date_cue(text: str) -> bool:
@@ -321,7 +337,8 @@ class LongMemoryStore:
                     updated_at TEXT NOT NULL,
                     events TEXT NOT NULL DEFAULT '[]',
                     scene TEXT NOT NULL DEFAULT '',
-                    story_events TEXT NOT NULL DEFAULT '[]'
+                    story_events TEXT NOT NULL DEFAULT '[]',
+                    continuity TEXT NOT NULL DEFAULT '{}'
                 )
                 """
             )
@@ -333,6 +350,8 @@ class LongMemoryStore:
                 conn.execute("ALTER TABLE user_memory ADD COLUMN scene TEXT NOT NULL DEFAULT ''")
             if "story_events" not in columns:
                 conn.execute("ALTER TABLE user_memory ADD COLUMN story_events TEXT NOT NULL DEFAULT '[]'")
+            if "continuity" not in columns:
+                conn.execute("ALTER TABLE user_memory ADD COLUMN continuity TEXT NOT NULL DEFAULT '{}'")
 
     def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
         return managed_connection(
@@ -342,7 +361,8 @@ class LongMemoryStore:
     def get(self, tg_user_id: int) -> LongMemory:
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                "SELECT facts, summary, covered_message_id, events, scene, story_events FROM user_memory WHERE tg_user_id = ?",
+                "SELECT facts, summary, covered_message_id, events, scene, story_events, continuity "
+                "FROM user_memory WHERE tg_user_id = ?",
                 (tg_user_id,),
             ).fetchone()
         if not row:
@@ -351,6 +371,10 @@ class LongMemoryStore:
             facts = tuple(str(f) for f in json.loads(row["facts"]) if isinstance(f, str))
         except ValueError:
             facts = ()
+        try:
+            continuity = SceneContinuity.restore(json.loads(row["continuity"]))
+        except (TypeError, ValueError):
+            continuity = SceneContinuity()
         return LongMemory(
             facts=facts,
             summary=str(row["summary"]),
@@ -358,6 +382,7 @@ class LongMemoryStore:
             events=_events_from_json(row["events"]),
             scene=str(row["scene"] or ""),
             story_events=_story_from_json(row["story_events"]),
+            continuity=continuity,
         )
 
     def generation(self, tg_user_id: int) -> int:
@@ -371,17 +396,18 @@ class LongMemoryStore:
             if expected_generation is not None and self._generation.get(tg_user_id, 0) != expected_generation:
                 return False
             conn.execute(
-                "INSERT INTO user_memory (tg_user_id, facts, summary, covered_message_id, updated_at, events, scene, story_events) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                "INSERT INTO user_memory (tg_user_id, facts, summary, covered_message_id, updated_at, events, scene, story_events, continuity) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(tg_user_id) DO UPDATE SET facts = excluded.facts, summary = excluded.summary, "
                 "covered_message_id = excluded.covered_message_id, updated_at = excluded.updated_at, "
-                "events = excluded.events, scene = excluded.scene, story_events = excluded.story_events",
+                "events = excluded.events, scene = excluded.scene, story_events = excluded.story_events, "
+                "continuity = excluded.continuity",
                 (tg_user_id, json.dumps(list(memory.facts), ensure_ascii=False), memory.summary,
                  memory.covered_message_id, now,
                  json.dumps([{"day": e.day, "what": e.what, "time": e.time} for e in memory.events],
                             ensure_ascii=False), memory.scene,
                  json.dumps([{"what": e.what, "keep": e.keep} for e in memory.story_events],
-                            ensure_ascii=False)),
+                            ensure_ascii=False), json.dumps(asdict(memory.continuity), ensure_ascii=False)),
             )
         return True
 
@@ -413,6 +439,7 @@ def memory_update_messages(
             "facts": list(memory.facts),
             "summary": memory.summary,
             "scene": memory.scene,
+            "confirmed": memory.continuity.facts(),
             "story_events": [{"what": e.what, "keep": e.keep} for e in memory.story_events],
             "events": [{"date": e.day, "time": e.time or None, "what": e.what} for e in memory.events],
         },
@@ -474,6 +501,9 @@ def parse_memory_update(
             break
     summary = one_line(data.get("summary"), SUMMARY_MAX_CHARS) or previous.summary
     scene = one_line(data.get("scene"), SCENE_MAX_CHARS) or previous.scene
+    # Упоминание места в воспоминании не подтверждает текущую сцену.
+    if previous.continuity.place and not scene.startswith(previous.continuity.place + "."):
+        scene = previous.scene
     story = _merge_story_events(data.get("story_events"), data.get("story_dropped"), previous.story_events)
     if not facts:
         # модель вернула пустой список: прежние факты не теряем
@@ -483,23 +513,28 @@ def parse_memory_update(
     if not events:
         # ключа нет или список пуст: прежние ещё не прошедшие события не теряем
         events = [e for e in previous.events if (_parse_day(e.day) or day) >= day]
-    if not facts and not summary and not events and not scene and not story:
-        return None
-    return LongMemory(
+    updated = replace(
+        previous,
         facts=tuple(facts), summary=summary, covered_message_id=covered_message_id, events=tuple(events),
         scene=scene, story_events=story,
     )
+    return None if updated.is_empty else updated
 
 
 def memory_block(memory: LongMemory, today: date | None = None) -> str:
     """Блок system prompt с памятью о собеседнике; пустая строка, если памяти ещё нет."""
     day = today or datetime.now(timezone.utc).date()
     upcoming = upcoming_events(memory, day)
-    if not memory.facts and not memory.summary and not memory.scene and not memory.story_events and not upcoming:
+    confirmed = memory.continuity.facts()
+    if not (memory.facts or memory.summary or memory.scene or memory.story_events or upcoming or confirmed):
         return ""
     lines = []
+    if confirmed:
+        lines.append("- Уточнения собеседника о текущей истории (приоритетнее биографии, снов и догадок): "
+                     + json.dumps(confirmed, ensure_ascii=False))
     if memory.scene:
-        lines.append(f"- Где они сейчас в их общей истории: {memory.scene}")
+        label = "Обстановка по сводке" if memory.continuity.place else "Где они сейчас в их общей истории"
+        lines.append(f"- {label}: {memory.scene}")
     if memory.story_events:
         lines.append("- Что между ними было (ключевые события их общей истории):")
         lines.extend(f"  — {event.what}" for event in memory.story_events)
@@ -530,7 +565,7 @@ async def refresh_memory(
     if not new_messages:
         return False
     generation = store.generation(tg_user_id)
-    previous = store.get(tg_user_id)
+    previous = apply_scene_updates(store.get(tg_user_id), new_messages)
     try:
         raw = await llm.complete(
             memory_update_messages(previous, new_messages, today),

@@ -461,3 +461,58 @@ def test_proactive_reply_is_dropped_if_the_conversation_changed_during_generatio
         app.bot.send_message.assert_not_awaited()
 
     asyncio.run(run())
+
+
+def test_proactive_and_reply_share_correction_after_a_long_pause(isolated_bot):
+    """Ни история, ни первая порция фоновой свёртки уже не содержат поправку."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    bot = isolated_bot
+
+    async def run():
+        uid = 181
+        bot.MEMORY.save(uid, bot.LongMemory(scene="Возле её квартиры под крышей."))
+        for _ in range(85):
+            bot.HISTORY.append(uid, "user", "Смотрю в окно.")
+        changed = bot.HISTORY.append(
+            uid, "user", "Посмотри, мы с тобой по прежнему в маленьком городе в Марокко."
+        )
+        bot.HISTORY.append(uid, "assistant", "Я всё ещё думала, что мы в Стокгольме.")
+        bot.HISTORY.append(182, "user", "Мы в Париже.")
+        for _ in range(25):
+            bot.HISTORY.append(uid, "user", "Я молчу.")
+        bot.HISTORY = bot.PersistentChatHistory(bot.CHAT_HISTORY_DB)
+        assert "Марокко" not in str(bot.HISTORY.recent(uid, limit=20))
+        stored = bot.MEMORY.get(uid)
+        live = bot.HISTORY.scene_snapshot(uid, stored)
+        assert live.continuity.place_source_id == changed and not live.scene
+        assert live.covered_message_id == stored.covered_message_id == 0
+        bot.BRAIN = None
+        bot._call_llm = AsyncMock(return_value="Молча подхожу к окну.")
+        await bot.generate_reply(uid, 99, "Я остаюсь.")
+        regular = bot._call_llm.await_args.args[0]
+        assert "Марокко" not in await bot._persona_prompt(182)
+        bot.BRAIN = SimpleNamespace(now=lambda: DAY, get_world_context=AsyncMock(return_value={}))
+        bot.current_draft_line = AsyncMock(return_value="")
+        bot.recent_people_stories = AsyncMock(return_value=[])
+        bot.snapshot_for_prompt = AsyncMock(return_value={})
+        sent = []
+        async def generate(messages, max_tokens):
+            sent.extend(messages)
+            bot.HISTORY.append(uid, "user", "Я ещё здесь.")  # отменить отправку
+            return "Уже поздно."
+
+        bot._call_llm = generate
+        await bot._send_proactive_now(None, uid, "companion:test", bot.HISTORY.recent(uid, limit=10), None)
+        assert sent[-1]["content"] == "[После паузы]"
+        for messages in (regular, sent):
+            system = "\n".join(m["content"] for m in messages if m["role"] == "system")
+            assert '"место сейчас": "Марокко"' in system
+            assert "Возле её квартиры под крышей" not in system
+            assert '"место сейчас": "Париже"' not in system
+        bot.HISTORY.clear(uid)
+        bot.MEMORY.clear(uid)
+        assert "Марокко" not in await bot._persona_prompt(uid)
+
+    asyncio.run(run())
