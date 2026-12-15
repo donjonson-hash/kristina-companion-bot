@@ -419,7 +419,8 @@ class LongMemoryStore:
 
 def _message_entry(message: Sequence[Any]) -> dict[str, str]:
     role, content = str(message[1]), str(message[2])
-    entry = {"who": "собеседник" if role == "user" else "Кристина", "text": content}
+    who = {"user": "собеседник", "dream": "Сон Кристины (образы сна, без подтверждения наяву)"}
+    entry = {"who": who.get(role, "Кристина"), "text": content}
     created = _parse_day(message[3]) if len(message) > 3 else None
     if created is not None:
         entry["date"] = f"{created.isoformat()} ({_WEEKDAYS_RU[created.weekday()]})"

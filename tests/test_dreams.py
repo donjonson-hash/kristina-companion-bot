@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import json
 import sqlite3
 import sys
 import tempfile
@@ -256,10 +257,11 @@ class _History:
             conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, tg_user_id INTEGER, "
                          "role TEXT, content TEXT, created_at TEXT)")
 
-    def append(self, uid: int, role: str, content: str) -> None:
+    def append(self, uid: int, role: str, content: str) -> int:
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute("INSERT INTO messages (tg_user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
-                         (uid, role, content, (self._now - timedelta(hours=10)).isoformat()))
+            cursor = conn.execute("INSERT INTO messages (tg_user_id, role, content, created_at) VALUES (?, ?, ?, ?)",
+                                  (uid, role, content, (self._now - timedelta(hours=10)).isoformat()))
+            return int(cursor.lastrowid)
 
     def recent(self, uid: int, limit: int = 20) -> list[dict[str, str]]:
         with sqlite3.connect(self.db_path) as conn:
@@ -290,6 +292,7 @@ class _App:
 def _dream_setup(
     s: Session, monkeypatch: pytest.MonkeyPatch, pro: bool = True, *,
     get_waking_scene: Callable[[int], dict[str, object]] | None = None,
+    **callbacks: Any,
 ) -> SimpleNamespace:
     pytest.importorskip("telegram")
     import dream_diary
@@ -297,6 +300,7 @@ def _dream_setup(
     monkeypatch.setattr(dream_diary, "_utc_now", lambda: s.clock.now_utc())
     history = _History(str(s.tmp / "history.db"), s.clock.now_utc())
     prompts: list[str] = []
+    requests: list[list[dict[str, str]]] = []
     consolidations: list[str] = []
     original = s.engine.run_sleep_consolidation
 
@@ -308,6 +312,7 @@ def _dream_setup(
 
     async def call_llm(messages: list[dict[str, str]], max_tokens: int = 2500) -> str:
         prompts.append(messages[0]["content"])
+        requests.append(messages)
         return "Мне приснился твой берег."
 
     async def draft_line() -> str:
@@ -321,21 +326,24 @@ def _dream_setup(
         reports[scope_id] = dict(report)
 
     app = _App()
+    diary = dream_diary.DreamDiaryStore(str(s.tmp / "dreams.db"))
     tick = dream_diary.register_dream_handlers(
         app,
-        dream_store=dream_diary.DreamDiaryStore(str(s.tmp / "dreams.db")),
+        dream_store=diary,
         entitlement_store=SimpleNamespace(is_age_verified=lambda uid: True, is_pro=lambda uid: pro, admin_ids=set()),
         history_store=history,
         get_brain_engine=lambda: s.brain,
-        call_llm=call_llm,
+        call_llm=callbacks.pop("call_llm", call_llm),
         base_system_prompt="ПЕРСОНА",
         landing_url="https://example.test",
         get_sleep_report=reports.get,
         get_draft_line=draft_line,
         get_waking_scene=get_waking_scene,
         save_sleep_report=save_report,
+        **callbacks,
     )
     return SimpleNamespace(tick=tick, app=app, history=history, prompts=prompts, reports=reports,
+                           requests=requests, diary=diary,
                            consolidations=consolidations, module=dream_diary, saved=saved)
 
 
@@ -478,5 +486,91 @@ def test_dream_waking_scene_is_private_and_current_for_manual_and_scheduled_deli
             assert "ТИЗЕР" in teasers[manual] and "Лиссабоне" in teasers[manual]
             assert "Марокко" not in teasers[manual]
             assert "Осло" in teasers[auto] and "Лиссабоне" not in teasers[auto]
+
+    asyncio.run(run())
+
+
+async def _request_dream(env: SimpleNamespace, uid: int) -> None:
+    update = SimpleNamespace(effective_user=SimpleNamespace(id=uid, language_code="ru"),
+                             effective_message=SimpleNamespace(chat_id=uid))
+    context = SimpleNamespace(args=[], bot=SimpleNamespace(send_chat_action=env.app.bot.send_message))
+    await env.app.command("dream")(update, context)
+
+
+def test_dream_recall_and_annotation_are_personal_and_exclude_the_ad(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        async with Session(MORNING) as s:
+            delivered = []
+
+            async def recall(uid: int) -> dict[str, object]:
+                return {"Мой замысел": f"Этюд номер {uid}"}
+
+            async def record(uid: int, mid: int, original: str, automatic: bool) -> None:
+                delivered.append((uid, mid, original, automatic, env.diary.user_dream_stats(uid)[0]))
+
+            env = _dream_setup(s, monkeypatch, pro=False, get_memory_context=recall, on_dream_delivered=record)
+            for uid in (19, 23):
+                env.history.append(uid, "user", "Смотрю на море.")
+                env.diary.record_delivery(uid, "free_demo", "Сон.")
+            s.clock.advance(hours=48)
+            await _request_dream(env, 19)
+            await env.tick()
+            assert delivered == [(19, 3, "Мне приснился твой берег.", False, 2),
+                                 (23, 4, "Мне приснился твой берег.", True, 2)]
+            assert len(env.consolidations) == len(env.requests) == len(env.app.sent) == 2
+            for (uid, sent), messages in zip(env.app.sent, env.requests, strict=True):
+                assert "Pro" in sent and "Этюд" not in messages[0]["content"]
+                assert messages[1]["role"] == "user"
+                assert list(json.loads(messages[1]["content"]).values()) == [await recall(uid)]
+                assert messages[2] == {"role": "user", "content": "Смотрю на море."}
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("during_send", [False, True])
+def test_clear_during_a_dream_never_restores_history(monkeypatch: pytest.MonkeyPatch, during_send: bool) -> None:
+    from unittest.mock import AsyncMock
+
+    async def run() -> None:
+        async with Session(MORNING) as s:
+            generation = 0
+
+            async def generate(messages, max_tokens):
+                nonlocal generation
+                if not during_send:
+                    generation += 1
+                return "Сон из прежней сессии."
+
+            async def send(chat_id, text):
+                nonlocal generation
+                generation += 1
+                env.app.sent.append((chat_id, text))
+
+            record = AsyncMock()
+            env = _dream_setup(s, monkeypatch, memory_generation=lambda uid: generation,
+                               on_dream_delivered=record, call_llm=generate)
+            env.app.bot.send_message = send
+            env.history.append(29, "user", "Последняя реплика.")
+            await env.tick()
+            assert len(env.app.sent) == int(during_send)
+            assert env.history.recent(29) == [{"role": "user", "content": "Последняя реплика."}]
+            assert env.diary.user_dream_stats(29) == (0, None)
+            record.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_memory_outage_does_not_retry_a_delivered_dream(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    async def run() -> None:
+        async with Session(MORNING) as s:
+            env = _dream_setup(s, monkeypatch, get_memory_context=AsyncMock(side_effect=TimeoutError),
+                               on_dream_delivered=AsyncMock(side_effect=TimeoutError))
+            env.history.append(41, "user", "Давно не виделись.")
+            await _request_dream(env, 41)
+            await env.tick()
+            assert env.app.sent == [(41, "Мне приснился твой берег.")]
+            assert env.diary.user_dream_stats(41)[0] == 1
 
     asyncio.run(run())

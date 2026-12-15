@@ -1,0 +1,266 @@
+"""Память одной пары. Core выбирает связи, исходные слова остаются в messages."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+import sqlite3
+from datetime import datetime, time, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from brain_backend import CloudBrain, LocalBrain
+from intention_capture import capture_intention
+from scene_continuity import SceneContinuity
+from sqlite_util import managed_connection
+
+logger = logging.getLogger("kristina_companion.memory")
+Brain = LocalBrain | CloudBrain
+
+_WORD = re.compile(r"[а-яёa-z]{3,}", re.IGNORECASE)
+_COMMON = frozenset({
+    "это", "эта", "эти", "что", "как", "когда", "где", "так", "еще", "тут", "она", "они", "его", "ему",
+    "для", "меня", "тебя", "тебе", "мне", "нас", "нам", "уже", "было", "была", "были", "был", "просто",
+    "сейчас", "очень", "него", "этот", "все", "есть", "нет", "давай", "раз", "сам", "кто", "потом", "тоже",
+    "или", "надо", "даже", "вдруг", "если", "только", "сегодня", "вчера", "завтра", "хочу", "твой", "мой",
+    "наш", "снова", "здесь", "самом", "деле", "помнишь", "помню", "правда", "почему", "сказал", "говорю",
+    "всегда", "пока", "the", "and", "was", "that", "you", "are", "for", "our", "this", "about", "with",
+})
+# Узкая форма совместного воспоминания. На уровне Core засвидетельствована именно
+# реплика собеседника об эпизоде. Обстановка наяву при этом не меняется.
+_PAST = re.compile(
+    r"(?:[—–-]\s*)?(?:(?:вчера|тогда|в ту ночь|в тот день|на самом деле)[, ]+)?"
+    r"мы(?: с тобой)? (?:[а-яё-]+ ){0,5}[а-яё]{2,}ли(?:сь)?\b[^?!.\n]{0,165}[.!]?",
+    re.IGNORECASE,
+)
+_DOUBT = re.compile(
+    r'[«»"“”„\[\]<>]|\b(?:если|бы|может|наверное|кажется|будто|словно|возможно|'
+    r'думал[аи]?|представ\w*|придум\w*|мечта\w*|сни\w*|присни\w*|сон|сне|могли|хотели)\b',
+    re.IGNORECASE,
+)
+_DREAM = re.compile(r"^(?:мне (?:при)?сни(?:лся|лась|лось|лись)|во сне)\b", re.IGNORECASE)
+
+
+def _key(scope: str, value: str) -> str:
+    data = scope + "\0" + value.casefold().replace("ё", "е")
+    return "k:" + hashlib.sha256(data.encode()).hexdigest()[:32]
+
+
+def cues(scope: str, text: str) -> list[str]:
+    """Имена в начале списка. Совпадение слова активирует связь, но не доказывает факт."""
+    words = [w for w in _WORD.findall(text) if w.casefold().replace("ё", "е") not in _COMMON]
+    words.sort(key=lambda w: not w[0].isupper())
+    # Слабая связь между падежными формами. Имя и доказательство всегда точные.
+    labels = dict.fromkeys(_key(scope, w) for w in words[:64])
+    for word in words[:64]:
+        if len(labels) >= 16:
+            break
+        if len(word) >= 6 and word.islower():
+            stem = re.sub(r"(?:ами|ями|ах|ях|ом|ем|ов|ев|[аяоеыуию])$", "", word)
+            labels[_key(scope, stem)] = None
+    return list(labels)[:16]
+
+
+def _now(brain: Brain) -> datetime:
+    return brain.now().astimezone(ZoneInfo(brain.profile.timezone))
+
+
+def _place(scope: str, place: str) -> dict[str, str]:
+    return {"subject": "pair", "relation": "place", "value": _key(scope, place)}
+
+
+def _people(scope: str, scene: SceneContinuity) -> list[dict[str, str]]:
+    facts = []
+    for pair in scene.distinct:
+        names = sorted([pair.first.split()[0], pair.second.split()[0]], key=str.casefold)
+        group = _key(scope, " ".join(names))
+        # Перестановка двух тёзок не переносит биографию с одного на другого.
+        for index, name in enumerate(names):
+            facts.append({"subject": f"person:{group}:{index}", "relation": "alias", "value": _key(scope, name)})
+    return facts
+
+
+class MemoryBridge:
+    """Ссылки на фрагменты журнала. Нет второго архива текстов и произвольных SQL из Core."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        with managed_connection(path) as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS memory_refs (
+                    message_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
+                    event_id TEXT NOT NULL, kind TEXT NOT NULL,
+                    start INTEGER NOT NULL, size INTEGER NOT NULL, due TEXT,
+                    UNIQUE (user_id, event_id)
+                )
+            """)
+
+    @staticmethod
+    def clear(db: sqlite3.Connection, uid: int) -> None:
+        db.execute("DELETE FROM memory_refs WHERE user_id=?", (uid,))
+
+    def _link(self, uid: int, message_id: int, event: str, kind: str, quote: str,
+              *, due: str | None = None) -> bool:
+        # Если за время запроса произошёл /clear, старого сообщения больше нет.
+        role = "assistant" if kind in ("plan", "dream") else "user"
+        with managed_connection(self.path) as db:
+            result = db.execute("""
+                INSERT OR IGNORE INTO memory_refs(message_id,user_id,event_id,kind,start,size,due)
+                SELECT id,tg_user_id,?,?,instr(content,?),?,? FROM messages
+                WHERE tg_user_id=? AND id=? AND role=? AND instr(content,?)>0
+            """, (event, kind, quote, len(quote), due, uid, message_id, role, quote))
+            return bool(result.rowcount)
+
+    async def observe(
+        self, brain: Brain, scope: str, uid: int, mid: int, event: str, text: str, scene: SceneContinuity,
+    ) -> bool:
+        """Один пакет на применённое событие. Возвращает True, если поменялась текущая сцена."""
+        if scene.place_source_id == mid or any(p.source_id == mid for p in scene.distinct):
+            previous = (await brain.scene_memory(scope))["facts"]
+            facts = []
+            if scene.place_source_id == mid:
+                place = _place(scope, scene.place)
+                for old in previous:
+                    if (old["subject"], old["relation"]) == ("pair", "place") and old["value"] != place["value"]:
+                        place["replaces"] = old["event_id"]
+                facts.append(place)
+            if any(p.source_id == mid for p in scene.distinct):
+                active = _people(scope, scene)
+                # Снимаем только наши вытесненные записи. У одной пары не более четырёх групп.
+                for old in previous:
+                    if (old["relation"] == "alias" and old["subject"].startswith("person:k:")
+                            and not any(f["subject"] == old["subject"] for f in active)):
+                        facts.append({"subject": old["subject"], "relation": "alias",
+                                      "value": None, "replaces": old["event_id"]})
+                fresh = SceneContinuity(distinct=tuple(p for p in scene.distinct if p.source_id == mid))
+                facts.extend(_people(scope, fresh))
+            await brain.observe_scene(scope, event_id=event, source="confirmed", facts=facts)
+            return True
+
+        fragment = text.strip()
+        if _DREAM.match(fragment):
+            await self._image(brain, scope, uid, mid, event, fragment, own=False)
+        elif len(fragment) <= 240 and _PAST.fullmatch(fragment) and not _DOUBT.search(fragment):
+            await brain.observe_scene(
+                scope, event_id=event, source="confirmed", episode_id=f"past:{event}",
+                facts=[{"subject": "peer", "relation": "recollection", "value": _key(scope, fragment)}],
+                cues=cues(scope, fragment),
+            )
+            self._link(uid, mid, event, "past", fragment)
+        return False
+
+    async def _image(self, brain: Brain, scope: str, uid: int, mid: int, event: str, text: str, *, own: bool) -> None:
+        # В ассоциацию входит только начало сна, без рекламного хвоста.
+        quote = text.split("\n", 1)[0][:240]
+        labels = cues(scope, quote)
+        facts = [{"subject": "self" if own else "peer", "relation": "image", "value": _key(scope, quote)}]
+        if own:
+            await brain.record_dream(scope, reply_id=event, facts=facts, cues=labels)
+        else:
+            await brain.observe_scene(scope, event_id=event, source="dream", facts=facts, cues=labels)
+            self._link(uid, mid, event, "reported_dream", quote)
+
+    async def dream(self, brain: Brain | None, scope: str, uid: int, mid: int, text: str, automatic: bool) -> None:
+        event = f"dream:{mid}"
+        # Тип доставленного сообщения известен и при отказе облака или повторном вопросе.
+        if not self._link(uid, mid, event, "dream", text) or brain is None:
+            return
+        recorded = await brain.record_assistant_reply(
+            scope_id=scope, reply_id=event, reply_text=text, is_proactive=automatic,
+        )
+        if recorded.get("accepted") is True:
+            await self._image(brain, scope, uid, mid, event, text.strip(), own=True)
+
+    async def plan(self, brain: Brain, scope: str, uid: int, mid: int, event: str, text: str) -> None:
+        quote = capture_intention(text)
+        if not quote:
+            return
+        now = _now(brain)
+        day = now.date() + timedelta(days=1)
+        topic = _key(scope, quote)
+        await brain.remember_intention(
+            scope, reply_id=event, intention_id=f"plan:{event}", topic=topic,
+            target={"subject": topic, "relation": "status", "value": "done"},
+            cues=cues(scope, quote), not_before=datetime.combine(day, time.min, now.tzinfo),
+        )
+        self._link(uid, mid, event, "plan", quote, due=day.isoformat())
+
+    async def retire(self, brain: Brain, scope: str, uid: int, event: str) -> None:
+        """Снять истёкшее напоминание при следующем входящем. Выполнение из времени не выводится."""
+        today = _now(brain).date().isoformat()
+        with managed_connection(self.path) as db:
+            rows = db.execute("SELECT event_id FROM memory_refs WHERE user_id=? AND due<?", (uid, today)).fetchall()
+        for row in rows:
+            try:
+                await brain.resolve_intention_memory(
+                    scope, intention_id=f"plan:{row[0]}", event_id=event, outcome="withdrawn",
+                )
+            except Exception as exc:  # noqa: BLE001 — отказ одной записи не отключает чтение остальных
+                # Закрытие могло сохраниться в ядре до перезапуска бота.
+                reason = getattr(exc, "detail", str(exc))
+                if reason not in ("intention already resolved", "no pending intention with this id"):
+                    logger.warning("Could not retire an expired reminder (%s)", type(exc).__name__)
+                    continue
+            with managed_connection(self.path) as db:
+                db.execute("DELETE FROM memory_refs WHERE user_id=? AND event_id=?", (uid, row[0]))
+
+    def project(self, uid: int, scope: str, memory: dict[str, Any], scene: SceneContinuity,
+                today: str, *, exclude: str = "") -> dict[str, object]:
+        """Разрешаем только локальные источники той же пары, роли и категории."""
+        result: dict[str, object] = {}
+        collisions = {a["alias"] for a in memory["attention"]["ambiguous"]}
+        ambiguous = [p.first.split()[0] for p in scene.distinct if _key(scope, p.first.split()[0]) in collisions]
+        if ambiguous:
+            result["Имя неоднозначно"] = ambiguous
+        types = {
+            ("episode", "confirmed", "observation", "past"): "Слова собеседника о прошлом",
+            ("association", "dream", "reply", "dream"): "Мой сон, без подтверждения наяву",
+            ("association", "dream", "observation", "reported_dream"): "Сон собеседника",
+            ("prospective", "intention", "reply", "plan"): "Мой план на сегодня, результат неизвестен",
+        }
+        if not memory["working"]:
+            return result
+        with managed_connection(self.path) as db:
+            for trace in memory["working"]:
+                if trace["event_id"] == exclude or trace["reason"] == "recent" or trace["zone"] == "scene":
+                    continue
+                # Голое имя тёзок не позволяет вернуть поступок одного из них.
+                if trace["matched"] and set(trace["matched"]) <= collisions and trace["zone"] != "prospective":
+                    continue
+                row = db.execute("""
+                    SELECT kind, substr(m.content,r.start,r.size), due
+                    FROM memory_refs r JOIN messages m ON m.id=r.message_id AND m.tg_user_id=r.user_id
+                    WHERE r.user_id=? AND r.event_id=?
+                """, (uid, trace["event_id"])).fetchone()
+                if not row:
+                    continue
+                kind, quote, due = row
+                label = types.get((trace["zone"], trace["source"], trace["channel"], kind))
+                if label and (due is None or due == today):
+                    result.setdefault(label, quote.strip().split("\n", 1)[0][:240] if kind == "dream" else quote)
+        return result
+
+    async def context(
+        self, brain: Brain, scope: str, uid: int, scene: SceneContinuity, *,
+        labels: list[str], memory: dict[str, Any] | None = None, exclude: str = "", question: str = "",
+    ) -> dict[str, object]:
+        # Та же строгая грамматика. Вопрос запускает проверку, но никогда не становится фактом.
+        candidate = ""
+        if question.endswith("?") and not re.search(r"[.!?\n]", question[:-1]):
+            candidate = SceneContinuity().observe(1, "user", question[:-1]).place
+        if candidate:
+            memory = await brain.recall_memory(scope, cues=labels, probe=[_place(scope, candidate)])
+        elif memory is None:
+            memory = await brain.recall_memory(scope, cues=labels)
+        data = self.project(uid, scope, memory, scene, _now(brain).date().isoformat(), exclude=exclude)
+        if candidate:
+            probe = memory["probe"]
+            evidence = probe["slots"][0]["evidence"]
+            # Прежняя запись сервера после офлайн-поправки не перевешивает журнал.
+            if evidence and scene.place and evidence["value"] == _key(scope, scene.place):
+                status = "подтверждено" if probe["status"] == "verified" else "противоречит текущему месту"
+                data["Проверка места в вопросе"] = [candidate, status]
+            elif not scene.place:
+                data["Проверка места в вопросе"] = [candidate, "нет подтверждения"]
+        return data
