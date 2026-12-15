@@ -55,6 +55,7 @@ from dream_diary import DreamDiaryStore, register_dream_handlers
 from long_memory import (
     LongMemory,
     LongMemoryStore,
+    apply_scene_updates,
     event_lines,
     event_phase,
     has_date_cue,
@@ -240,6 +241,18 @@ class PersistentChatHistory:
             ).fetchall()
         return [(int(r["id"]), str(r["role"]), str(r["content"]), str(r["created_at"])) for r in rows]
 
+    def scene_snapshot(self, tg_user_id: int, memory: LongMemory) -> LongMemory:
+        """Применить уточнения после свёртки, даже если она отстала на несколько пакетов."""
+        with self._lock, self._connect() as conn:
+            cursor = conn.execute(
+                "SELECT id, role, content FROM messages WHERE tg_user_id = ? AND id > ? "
+                "AND role = 'user' ORDER BY id",
+                (tg_user_id, memory.covered_message_id),
+            )
+            while rows := cursor.fetchmany(80):
+                memory = apply_scene_updates(memory, rows)
+        return memory
+
     def hours_since_last_user_message(self, tg_user_id: int) -> float | None:
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -357,7 +370,9 @@ async def _persona_prompt(user_id: int, today: date | None = None, *, memory: Lo
         with contextlib.suppress(Exception):
             people_history = await recent_people_stories(BRAIN)
     life = life_block(BIOGRAPHY, draft_line, draft_day, PEOPLE, people_history)
-    return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(memory if memory is not None else MEMORY.get(user_id), today)
+    stored = memory if memory is not None else MEMORY.get(user_id)
+    live = HISTORY.scene_snapshot(user_id, stored)
+    return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(live, today)
 
 
 def _todays_sleep_report(scope_id: str) -> dict[str, Any] | None:
@@ -645,7 +660,7 @@ async def _send_proactive_now(
         if p_lang == "ru"
         else f"\n\n[You are reaching out first after a pause, in the other person's language. {why}]"
     )
-    trigger = "[Начало нового разговора]" if p_lang == "ru" else "[Start of a new conversation]"
+    trigger = "[После паузы]" if p_lang == "ru" else "[After a pause]"
     focus = None
     if not reason_note:
         with contextlib.suppress(sqlite3.Error):
