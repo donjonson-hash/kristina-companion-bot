@@ -1364,7 +1364,8 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await msg.reply_text("Кажется, в голосовом была тишина — скажи ещё раз ✨")
         return
 
-    safe_reply = check_sfw_input(transcript)
+    lang = detect_user_lang(user.language_code, transcript)
+    safe_reply = check_sfw_input(transcript, lang=lang)
     if safe_reply:
         await msg.reply_text(safe_reply)
         return
@@ -1372,7 +1373,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     target_delay = 0.0
     receipt = None
     try:
-        label = "Голосовое сообщение пользователя" if detect_user_lang(user.language_code, transcript) == "ru" else "User voice message"
+        label = "Голосовое сообщение пользователя" if lang == "ru" else "User voice message"
         reply, _, target_delay, receipt = await generate_reply(
             user.id, update.update_id, f"[{label}]: {transcript}", chat_id=msg.chat_id,
             seen_reply=seen_reply, transcript=transcript,
