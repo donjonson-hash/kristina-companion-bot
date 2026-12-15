@@ -112,6 +112,7 @@ BRAIN_STATE_DB = os.getenv("COMPANION_BRAIN_DB", str(DATA_DIR / "companion_brain
 # учится на ней (один сон за ночь; дневник снов берёт его отчёт). 1 — включено.
 ADAPTIVE_LEARNING = os.getenv("COMPANION_ADAPTIVE_LEARNING", "0").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_NEURONS = os.getenv("COMPANION_MEMORY_NEURONS", "1").strip().lower() in ("1", "true", "yes", "on")
+SCENE_CLOCK = os.getenv("COMPANION_SCENE_CLOCK", "1").strip().lower() in ("1", "true", "yes", "on")
 CHAT_HISTORY_DB = os.getenv("COMPANION_HISTORY_DB", str(DATA_DIR / "companion_history.db"))
 DREAM_DIARY_DB = os.getenv("COMPANION_DREAMS_DB", str(DATA_DIR / "companion_dreams.db"))
 TTS_FEATURE_ENABLED = os.getenv("TTS_FEATURE_ENABLED", "0") == "1"
@@ -320,6 +321,7 @@ def _build_companion_profile() -> PersonaProfile:
             language="ru",  # ядро 1.10+: строки состояния для LLM — по-русски
             adaptive_learning=ADAPTIVE_LEARNING,
             memory_neurons=MEMORY_NEURONS,
+            scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
         )
     return PersonaProfile(
         persona_id="kristina_affection",
@@ -329,6 +331,7 @@ def _build_companion_profile() -> PersonaProfile:
         language="ru",
         adaptive_learning=ADAPTIVE_LEARNING,
         memory_neurons=MEMORY_NEURONS,
+        scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
     )
 
 
@@ -580,16 +583,16 @@ async def _refresh_long_memory(user_id: int, mentioned_date: bool = False) -> No
         _MEMORY_BUSY.discard(user_id)
 
 
-async def _state_lines_for_appraisal(scope_id: str) -> list[str]:
-    """Состояние Кристины перед репликой — словами, для аппрайзера. Сбой не мешает ответу."""
-    if BRAIN is None:
-        return []
-    try:
-        snapshot = await snapshot_for_prompt(BRAIN, scope_id)
-        return describe_state(snapshot, axis_baseline(BRAIN))
-    except Exception:
-        logger.exception("State snapshot for appraisal failed for scope=%s", scope_id)
-        return []
+async def _state_for_appraisal(scope_id: str) -> tuple[list[str], str | None]:
+    """Состояние и часы берём из одного снимка до входящей реплики."""
+    if BRAIN is not None:
+        try:
+            snapshot = await snapshot_for_prompt(BRAIN, scope_id)
+            fast = snapshot.get("fast_state") or {}
+            return describe_state(snapshot, axis_baseline(BRAIN)), fast.get("timezone")
+        except Exception:
+            logger.exception("State snapshot for appraisal failed for scope=%s", scope_id)
+    return [], None
 
 
 async def synthesize_voice_bytes(text: str, voice_tag: str = "") -> bytes | None:
@@ -1021,15 +1024,14 @@ async def generate_reply(
     if BRAIN is not None:
         try:
             await _feel_draft_day_once(scope_id)
-            state_lines = await _state_lines_for_appraisal(scope_id)
+            state_lines, agent_timezone = await _state_for_appraisal(scope_id)
             ingest_res, counterpart = await BRAIN.ingest_turn(
                 scope_id, f"tg:{update_id}", text, history=recent_history, state_lines=state_lines,
-                summary=memory.summary, episodes=[e.facts() for e in episodes],
+                summary=memory.summary, episodes=[e.facts() for e in episodes], agent_timezone=agent_timezone,
                 memory_cues=cues(scope_id, spoken) if MEMORY_NEURONS and not synthetic else None,
             )
-            world_ctx = await BRAIN.get_world_context(scope_id=scope_id)
         except Exception:
-            logger.exception("BrainEngine ingest/world failed for scope=%s", scope_id)
+            logger.exception("BrainEngine ingest failed for scope=%s", scope_id)
 
     focus = None
     recollection = {}
@@ -1044,6 +1046,17 @@ async def generate_reply(
             )
         except (sqlite3.Error, TypeError, ValueError):
             logger.exception("Could not link reply to experience")
+    if BRAIN is not None and ingest_res is not None:
+        try:
+            # Место подтверждается после ingest. При переезде обновляем только снимок,
+            # без повторной оценки, записи события или фонового тика.
+            world_ctx = await BRAIN.get_world_context(scope_id=scope_id)
+            zone = world_ctx.get("agent_timezone")
+            if zone and zone != (ingest_res.get("fast_state") or {}).get("timezone"):
+                after = await snapshot_for_prompt(BRAIN, scope_id)
+                ingest_res = {**ingest_res, "fast_state": after["fast_state"]}
+        except Exception:
+            logger.exception("BrainEngine world context failed for scope=%s", scope_id)
     thought = await _thought_line(scope_id, focus)
     today = _user_today(world_ctx)
     brain_block = _format_brain_context(

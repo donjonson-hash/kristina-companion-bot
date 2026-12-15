@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
@@ -131,8 +132,9 @@ class LocalBrain:
         summary: str = "",
         episodes: Sequence[Mapping[str, str]] = (),
         memory_cues: list[str] | None = None,
+        agent_timezone: str | None = None,
     ) -> tuple[dict[str, Any], Counterpart | None]:
-        with appraisal_turn(state_lines, summary=summary, episodes=episodes) as turn:
+        with appraisal_turn(state_lines, summary=summary, episodes=episodes, agent_timezone=agent_timezone) as turn:
             res = await self.engine.ingest_message(
                 scope_id=scope_id, event_id=event_id, user_input=text, history=history, memory_cues=memory_cues
             )
@@ -163,7 +165,8 @@ class LocalBrain:
         return await self.engine.get_world_context(scope_id=scope_id)
 
     async def snapshot(self, scope_id: str) -> dict[str, Any]:
-        fast = await self.engine.emotions.get_emotional_state(scope_id)
+        profile = await self.engine.profile_for(scope_id)
+        fast = await self.engine.emotions.get_emotional_state(scope_id, profile=profile)
         dominant = await self.engine.modes.dominant(scope_id, limit=DOMINANT_MODES)
         return {
             "fast_state": fast,
@@ -271,16 +274,24 @@ class CloudBrain:
         try:
             await self.client.set_character("__default__", sheet)
         except BrainValidationError as exc:
-            # Серверы до 1.18 отвергают новые поля. Не маскируем другие ошибки профиля.
-            if not exc.detail.startswith("Unknown character fields:") or "'memory_neurons'" not in exc.detail:
+            # 1.18 поддерживает память без часов сцены. Старые серверы могут отвергнуть оба поля.
+            optional = ("scene_clock", "memory_neurons")
+            if not exc.detail.startswith("Unknown character fields:") or not any(
+                repr(field) in exc.detail for field in optional
+            ):
                 raise
-            sheet.pop("memory_neurons")
+            for field in optional:
+                if repr(field) in exc.detail:
+                    sheet.pop(field)
+            if not sheet.get("memory_neurons"):
+                sheet.pop("scene_clock", None)
             if not sheet["governor_in_decisions"] and not sheet["governor_axes"]:
                 for field in ("governor_in_decisions", "governor_axes"):
                     if repr(field) in exc.detail:
                         sheet.pop(field)
-            logger.warning("Older BrainEngine Cloud profile, automatic memory is unavailable")
+            logger.warning("Older BrainEngine Cloud profile, using home clock")
             await self.client.set_character("__default__", sheet)
+            self._profile = replace(self._profile, scene_clock=False)
         self._automatic_memory = bool(sheet.get("memory_neurons"))
 
     async def shutdown(self) -> None:
@@ -304,8 +315,9 @@ class CloudBrain:
         summary: str = "",
         episodes: Sequence[Mapping[str, str]] = (),
         memory_cues: list[str] | None = None,
+        agent_timezone: str | None = None,
     ) -> tuple[dict[str, Any], Counterpart | None]:
-        with appraisal_turn(state_lines, summary=summary, episodes=episodes) as turn:
+        with appraisal_turn(state_lines, summary=summary, episodes=episodes, agent_timezone=agent_timezone) as turn:
             appraisal = await self.appraiser.assess_event(text, history=history) if self.appraiser else None
         fields: dict[str, Any] = {}
         if appraisal is not None:

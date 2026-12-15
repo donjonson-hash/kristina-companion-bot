@@ -277,3 +277,75 @@ def test_delivery_creates_a_proactive_plan_only_once_and_rollback_keeps_the_chat
             await bot.BRAIN.shutdown()
 
     asyncio.run(run())
+
+
+def test_confirmed_trip_updates_the_reply_and_survives_sleep_without_moving_the_other_pair(session):
+    from zoneinfo import ZoneInfo
+
+    bot, uid, scope, clock, start = session
+    clock.set_utc(datetime(2026, 12, 15, 12, 21, tzinfo=UTC))
+
+    def rendered_time(zone):
+        return "Её время: " + clock.now_utc().astimezone(ZoneInfo(zone)).strftime("%H:%M")
+
+    async def run():
+        await start()
+        try:
+            bot.BRAIN.ingest_turn = AsyncMock(wraps=bot.BRAIN.ingest_turn)
+            bot.BRAIN.heartbeat_tick = AsyncMock(side_effect=AssertionError("No extra tick"))
+            await bot.generate_reply(uid, 1, "[Голос]", transcript="Мы прилетели в Марокко.")
+            system = bot._call_llm.await_args.args[0][0]["content"]
+            assert rendered_time("Africa/Casablanca") in system and system.count("Её время:") == 1
+            bot.BRAIN.ingest_turn.assert_awaited_once()
+            assert (await bot.BRAIN.snapshot(scope))["fast_state"]["timezone"] == "Africa/Casablanca"
+            for event, speech in enumerate((
+                "Я сейчас в Москве.", "Во сне мы в Токио.", "Завтра мы в Москве.",
+                "Мы в Москве?", "Вчера мы были в Москве.", "«Мы в Токио»", "Мы не в Токио.",
+                "Представь. Мы в Москве.", "Я вспоминаю Стокгольм.", "Мы возвращаемся в Москву.",
+            ), 2):
+                await bot.generate_reply(uid, event, speech)
+                assert (await bot.BRAIN.snapshot(scope))["fast_state"]["timezone"] == "Africa/Casablanca"
+            await bot.generate_reply(uid + 1, 80, "Я на Шри-Ланке.")
+            assert rendered_time("Europe/Stockholm") in bot._call_llm.await_args.args[0][0]["content"]
+        finally:
+            await bot.BRAIN.shutdown()
+        clock.advance(hours=3, minutes=7)
+        await start()
+        try:
+            lines, zone = await bot._state_for_appraisal(scope)
+            assert zone == "Africa/Casablanca" and rendered_time(zone) in str(lines)
+            await bot.generate_reply(uid, 81, "Мы не в Марокко, а в Москве.")
+            assert rendered_time("Europe/Moscow") in bot._call_llm.await_args.args[0][0]["content"]
+            await bot.generate_reply(uid, 82, "Мы в России.")
+            assert (await bot.BRAIN.snapshot(scope))["fast_state"]["timezone"] == "Europe/Stockholm"
+            await bot.generate_reply(uid, 83, "Мы на Шри-Ланке.")
+            assert rendered_time("Asia/Colombo") in bot._call_llm.await_args.args[0][0]["content"]
+            await bot.generate_reply(uid, 84, "Мы вернулись в Стокгольм.")
+            assert (await bot.BRAIN.snapshot(scope))["fast_state"]["timezone"] == "Europe/Stockholm"
+        finally:
+            await bot.BRAIN.shutdown()
+
+    asyncio.run(run())
+
+
+def test_cloud_uses_the_same_clock_in_appraisal_and_chat_while_user_calendar_stays_independent(session):
+    bot, uid, scope, _, _ = session
+
+    async def run():
+        async with cloud_brain(profile=bot._build_companion_profile()) as brain:
+            bot.BRAIN = brain
+            llm = brain.appraiser.llm
+            llm.complete = AsyncMock(wraps=llm.complete)
+            await bot.generate_reply(uid, 1, "Мы сейчас в Марракеше.")
+            assert (await brain.snapshot(scope))["fast_state"]["timezone"] == "Africa/Casablanca"
+            world = await brain.get_world_context(scope_id=scope)
+            assert world["agent_timezone"] == "Africa/Casablanca"
+            assert world["counterparty_timezone"] == "Europe/Lisbon"
+            await bot.generate_reply(uid, 2, "Посмотри в окно.")
+            prompt = llm.complete.await_args.args[0][1]["content"]
+            assert "(Africa/Casablanca)" in prompt and "(Europe/Stockholm)" not in prompt
+            assert llm.complete.await_count == 2
+            await brain.clear_expectations(scope)
+            assert (await brain.snapshot(scope))["fast_state"]["timezone"] == "Europe/Stockholm"
+
+    asyncio.run(run())

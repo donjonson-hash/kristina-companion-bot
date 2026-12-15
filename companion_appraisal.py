@@ -113,6 +113,7 @@ class AppraisalTurn:
 
     state_lines: tuple[str, ...] = ()
     counterpart: Counterpart | None = field(default=None)
+    agent_timezone: str | None = None
     summary: str = ""
     episodes: Sequence[Mapping[str, str]] = ()
 
@@ -125,13 +126,17 @@ _CURRENT_TURN: contextvars.ContextVar[AppraisalTurn | None] = contextvars.Contex
 @contextlib.contextmanager
 def appraisal_turn(
     state_lines: Sequence[str] = (), *, summary: str = "", episodes: Sequence[Mapping[str, str]] = (),
+    agent_timezone: str | None = None,
 ) -> Iterator[AppraisalTurn]:
     """Открывает ход: внутри него аппрайзер видит состояние Кристины и возвращает сведения о собеседнике.
 
     Контекст обязательно закрывается: обработчики бота выполняются в одной задаче, и без сброса
     состояние прошлого хода утекло бы в следующий.
     """
-    turn = AppraisalTurn(state_lines=tuple(str(line) for line in state_lines if line), summary=summary, episodes=episodes)
+    turn = AppraisalTurn(
+        state_lines=tuple(str(line) for line in state_lines if line), summary=summary, episodes=episodes,
+        agent_timezone=agent_timezone,
+    )
     token = _CURRENT_TURN.set(turn)
     try:
         yield turn
@@ -197,8 +202,10 @@ class CompanionAppraiser(CognitiveAppraiser):
         summary: str = "",
         episodes: Sequence[Mapping[str, str]] = (),
     ) -> list[dict[str, str]]:
-        local_now = self.clock.now_local(self.profile.timezone)
-        parts = [f"Время у Кристины: {local_now.strftime('%Y-%m-%d %H:%M')} ({self.profile.timezone})."]
+        turn = current_turn()
+        zone = turn.agent_timezone if turn and turn.agent_timezone else self.profile.timezone
+        local_now = self.clock.now_local(zone)
+        parts = [f"Время у Кристины: {local_now.strftime('%Y-%m-%d %H:%M')} ({zone})."]
         if state_lines:
             parts.append("Состояние Кристины перед этой репликой:\n" + "\n".join(f"- {line}" for line in state_lines))
         else:

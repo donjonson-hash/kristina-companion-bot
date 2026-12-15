@@ -108,3 +108,34 @@ def test_legacy_cloud_starts_without_claiming_to_have_erased_anything(tmp_path: 
             await brain.shutdown()
 
     asyncio.run(run())
+
+
+def test_cloud_118_keeps_memory_and_home_time_when_scene_clock_is_unsupported(tmp_path: Path) -> None:
+    calls = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        if request.method == "PUT" and "scene_clock" in body:
+            return httpx.Response(422, json={"detail": "Unknown character fields: ['scene_clock']"})
+        if request.method == "PUT":
+            assert body["memory_neurons"] and body["timezone"] == ENABLED.timezone
+            return httpx.Response(200, json={"revision": 1})
+        assert request.url.path == "/v1/ingest" and body["memory_cues"] == ["city"]
+        return httpx.Response(200, json={"event_applied": True})
+
+    async def run() -> None:
+        brain = CloudBrain(
+            AsyncBrainEngine(api_key="test-tenant", base_url="http://cloud", transport=httpx.MockTransport(serve)),
+            profile=replace(ENABLED, scene_clock=True), appraiser=None,
+            life_store=AsyncSQLiteStateStore(str(tmp_path / "old_cloud.db")),
+        )
+        await brain.start()
+        try:
+            assert not brain.profile.scene_clock
+            await brain.ingest_turn(SCOPE, "first", "Мы в Токио.", memory_cues=["city"])
+            assert len(calls) == 3
+        finally:
+            await brain.shutdown()
+
+    asyncio.run(run())
