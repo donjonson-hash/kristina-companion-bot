@@ -1344,6 +1344,7 @@ def main() -> None:
         get_sleep_report=_todays_sleep_report,
         save_sleep_report=_save_sleep_report,
         get_draft_line=_draft_line_for_dreams,
+        get_waking_scene=lambda uid: HISTORY.scene_snapshot(uid, MEMORY.get(uid)).continuity.facts(),
         # С самообучением Pro-собеседников усыпляет ядро; бесплатным оно сердцебиение не ведёт,
         # и их сон по-прежнему консолидируется в момент рассказа.
         may_consolidate=lambda is_pro: not (ADAPTIVE_LEARNING and is_pro),

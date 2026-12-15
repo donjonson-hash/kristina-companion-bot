@@ -15,7 +15,9 @@ _NAME = r"[А-ЯЁA-Z][а-яёa-z]{1,28}(?:-(?:на-)?[А-ЯЁA-Z][а-яёa-z]{1
 _PLACE = rf"{_NAME}(?: {_NAME})?"
 # Только утверждение о совместном настоящем или состоявшемся перемещении.
 _HERE = re.compile(
-    r"(?i:\bмы(?: с тобой)?(?: сейчас| теперь| уже| вс[её] ещ[её]| по[- ]прежнему)?"
+    r"(?i:(?:[—–-]\s*)?(?:(?:оглянись|посмотри|на самом деле|в действительности|"
+    r"наяву|а сейчас|а теперь|сейчас|теперь|вот и|нет)[,.: —–-]+)?"
+    r"мы(?: с тобой)?(?: сейчас| теперь| уже| вс[её] ещ[её]| по[- ]прежнему)?"
     r"(?: находимся| (?:при(?:ехали|летели|были)|переехали|вернулись))?)"
     rf"(?: (?i:из) {_PLACE}| (?i:не (?:в|на)) {_PLACE},? (?i:а))? (?i:в|на) "
     r"(?:(?i:(?:[а-яё-]+ )?(?:городе|деревне|пос[её]лке) в ))?"
@@ -27,8 +29,14 @@ _DISTINCT = re.compile(
     r"(?i:(?:это )?(?:просто )?(?:(?:дв[ае] )?разны(?:е|х) (?:люди|человека|женщины|мужчины)|т[её]зки))\b"
     rf"|(?i:\b(?:дв[ае](?: разные)?|другая|другой)) (?P<same>{_NAME})\b"
 )
-# В рассказе о сне и в цитате уточнение может идти отдельным предложением.
-_INDIRECT = re.compile(r'«|»|"|\b(?:во сне|(?:при)?сни\w*|в мечтах|представ\w*)\b', re.IGNORECASE)
+# Слова «снимаю», «снизу» и «после сна» не переводят рассказ в сон.
+_DREAM = re.compile(
+    r"\b(?:во сне|в мо[её]м сне|(?:при)?сни(?:лся|лась|лось|лись|тся|ться)|"
+    r"(?:видел[аи]?|увидел[аи]?|приснился) (?:мне )?сон|в мечтах|представ(?:ь|ил[аи]?|ляю))\b",
+    re.IGNORECASE,
+)
+_WAKING = re.compile(r"^[—–-]?\s*(?:наяву|на самом деле|в действительности|а сейчас|а теперь|оглянись)\b", re.I)
+_QUOTED = re.compile(r'«[^»]*»|"[^"]*"|“[^”]*”|„[^“]*“')
 _UNCERTAIN = re.compile(
     r'[?\[\]<>\d]|\b(?:если|бы|будто|кажется|может|возможно|наверное|вчера|завтра|раньше|'
     r'мечта[люе]\w*|вспом\w*|сказ\w*|говорил\w*|думал\w*)\b',
@@ -51,14 +59,23 @@ class SceneContinuity:
 
     def observe(self, source_id: int, role: str, text: str) -> SceneContinuity:
         """Одна реплика из журнала в хронологическом порядке."""
-        if role != "user" or source_id <= 0 or _INDIRECT.search(text):
+        if role != "user" or source_id <= 0 or source_id < self.place_source_id:
             return self
         state = self
+        text = _QUOTED.sub(" … ", text)
+        if any(mark in text for mark in '«»"“”„'):
+            return self
+        dreaming = False
         for chunk in re.split(r"[.!\n]", text):
             sentence = " ".join(chunk.split())
-            if not sentence or len(sentence) > 500 or _UNCERTAIN.search(sentence):
+            if _DREAM.search(sentence):
+                dreaming = True
+            elif _WAKING.match(sentence):
+                dreaming = False
+            if dreaming or not sentence or len(sentence) > 500 or _UNCERTAIN.search(sentence):
                 continue
-            found = _HERE.search(sentence)
+            # Берём самостоятельное утверждение, а не хвост «она думает, что мы в …».
+            found = _HERE.fullmatch(sentence)
             if found and source_id >= state.place_source_id:
                 state = replace(state, place=found["place"], place_source_id=source_id)
             if re.search(r"\bне\b", sentence, re.I):

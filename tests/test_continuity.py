@@ -125,3 +125,21 @@ def test_namesake_origins_survive_a_shorter_reference_and_do_not_move_the_scene(
     assert saved.continuity.place == "Осло"
     assert len(saved.continuity.distinct) == 1
     assert "Анна из Рима" in memory_block(saved) and "Анна из Лиссабона" in memory_block(saved)
+
+
+@pytest.mark.parametrize("new_line, expected", [
+    ("Это неправда, что мы в Стокгольме.", "Марокко"),
+    ("Она думает, что мы в Стокгольме.", "Марокко"),
+    ("В прошлый раз мы в Риме.", "Марокко"),
+    ("Я видел сон. Мы в Риме.", "Марокко"),
+    ("Я снимаю пальто. Мы в Стокгольме.", "Стокгольме"),
+    ("Мы в Париже! Снизу пахнет кофе.", "Париже"),
+    ("Она сказала «мы в Риме». Мы теперь в Порту.", "Порту"),
+    ("Мне снилось, что мы в Риме. А сейчас мы в Порту.", "Порту"),
+    ("— Оглянись, мы с тобой по-прежнему в маленьком городе в Чили.", "Чили"),
+    ("Мы не в Риме, а в Лиссабоне.", "Лиссабоне"),
+])
+def test_a_correction_is_a_direct_statement_not_a_quoted_location(new_line, expected):
+    before = apply_scene_updates(LongMemory(), [(1, "user", "Мы в Марокко.")])
+    current = apply_scene_updates(before, [(2, "user", new_line)])
+    assert current.continuity.place == expected

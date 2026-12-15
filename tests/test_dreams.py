@@ -10,7 +10,7 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
@@ -287,7 +287,10 @@ class _App:
         return next(h.callback for h in self.handlers if name in getattr(h, "commands", ()))
 
 
-def _dream_setup(s: Session, monkeypatch: pytest.MonkeyPatch, pro: bool = True) -> SimpleNamespace:
+def _dream_setup(
+    s: Session, monkeypatch: pytest.MonkeyPatch, pro: bool = True, *,
+    get_waking_scene: Callable[[int], dict[str, object]] | None = None,
+) -> SimpleNamespace:
     pytest.importorskip("telegram")
     import dream_diary
 
@@ -329,6 +332,7 @@ def _dream_setup(s: Session, monkeypatch: pytest.MonkeyPatch, pro: bool = True) 
         landing_url="https://example.test",
         get_sleep_report=reports.get,
         get_draft_line=draft_line,
+        get_waking_scene=get_waking_scene,
         save_sleep_report=save_report,
     )
     return SimpleNamespace(tick=tick, app=app, history=history, prompts=prompts, reports=reports,
@@ -427,5 +431,52 @@ def test_consolidation_done_for_a_dream_is_saved_and_not_repeated(monkeypatch: p
             assert env.consolidations == [scope]  # отчёта не было — консолидация выполнена здесь
             assert env.saved == [scope]
             assert env.reports[scope].get("dream_seed") is not None
+
+    asyncio.run(run())
+
+
+def test_dream_waking_scene_is_private_and_current_for_manual_and_scheduled_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Одна и та же деталь сна, разные места пробуждения, поправки за окном переписки."""
+    from long_memory import LongMemory, LongMemoryStore, apply_scene_updates
+
+    async def run() -> None:
+        async with Session(MORNING - timedelta(hours=10)) as s:
+            manual, auto = 707, 808
+            memory = LongMemoryStore(str(s.tmp / "memory.db"))
+            env = _dream_setup(s, monkeypatch, pro=False,
+                               get_waking_scene=lambda uid: memory.get(uid).continuity.facts())
+            for uid, text in ((manual, "Мы в Марокко. Это другая Анна."), (auto, "Мы в Осло.")):
+                scope = f"companion:{hash_telegram_user(uid)}"
+                await s.say("warmth", 0.9, scope, detected_location="Коломбо")
+                memory.save(uid, apply_scene_updates(LongMemory(summary="Личная запись"), [(1, "user", text)]))
+                env.history.append(uid, "user", text)
+                for _ in range(14):
+                    env.history.append(uid, "user", "До завтра.")
+            s.clock.advance(hours=10)
+            update = SimpleNamespace(effective_user=SimpleNamespace(id=manual, language_code="ru"),
+                                     effective_message=SimpleNamespace(chat_id=manual))
+            context = SimpleNamespace(args=[], bot=SimpleNamespace(send_chat_action=env.app.bot.send_message))
+            await env.app.command("dream")(update, context)
+            await env.tick()
+            assert [uid for uid, _ in env.app.sent] == [manual, auto]
+            for uid, prompt in zip((manual, auto), env.prompts, strict=True):
+                dream, waking = prompt.split("[ПОСЛЕ ПРОБУЖДЕНИЯ]")
+                assert "Коломбо" in dream and "Личная запись" not in prompt
+                assert "Анна" not in dream and "Марокко" not in dream and "Осло" not in dream
+                if uid == manual:
+                    assert "Марокко" in waking and "Анна" in waking and "Осло" not in waking
+                else:
+                    assert "Осло" in waking and "Анна" not in waking and "Марокко" not in waking
+
+            # При следующем автоматическом тизере заново читаем место, не кэшируем его на день.
+            memory.save(manual, apply_scene_updates(memory.get(manual), [(25, "user", "Мы в Лиссабоне.")]))
+            s.clock.advance(hours=48)
+            await env.tick()
+            teasers = dict(zip((uid for uid, _ in env.app.sent[2:]), env.prompts[2:], strict=True))
+            assert "ТИЗЕР" in teasers[manual] and "Лиссабоне" in teasers[manual]
+            assert "Марокко" not in teasers[manual]
+            assert "Осло" in teasers[auto] and "Лиссабоне" not in teasers[auto]
 
     asyncio.run(run())

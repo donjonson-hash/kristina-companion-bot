@@ -65,6 +65,7 @@ if __name__ == "__main__" and "--install" in sys.argv:
     raise SystemExit(0)
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -185,6 +186,7 @@ async def compose_dream_message(
     draft_line: str = "",
     save_sleep_report: Callable[[str, Mapping[str, Any]], None] | None = None,
     consolidate_if_missing: bool = True,
+    get_waking_scene: Callable[[int], dict[str, object]] | None = None,
 ) -> tuple[str, str]:
     """Generate personalized SFW dream text + matched scene tag.
 
@@ -245,6 +247,14 @@ async def compose_dream_message(
         if chat_lang == "ru"
         else " Write STRICTLY in the exact language used by the user in recent messages (default to natural English if none) — zero Russian words."
     )
+    waking_scene = get_waking_scene(user_id) if get_waking_scene is not None else None
+    if waking_scene:
+        dream_directive += (
+            "\n\n[ПОСЛЕ ПРОБУЖДЕНИЯ]\n"
+            "В утреннем отклике учитывай подтверждённые собеседником обстоятельства наяву. "
+            "Они не ограничивают образы сна. Упоминать эти детали необязательно.\n"
+            + json.dumps(waking_scene, ensure_ascii=False) + "\n"
+        )
     dream_directive = dream_directive + lang_note
     trigger_turn = {
         "role": "user",
@@ -299,13 +309,15 @@ def register_dream_handlers(
     get_draft_line: Callable[[], Awaitable[str]] | None = None,
     save_sleep_report: Callable[[str, Mapping[str, Any]], None] | None = None,
     may_consolidate: Callable[[bool], bool] | None = None,
+    get_waking_scene: Callable[[int], dict[str, object]] | None = None,
 ) -> Callable[[], Awaitable[None]]:
     """Register `/dream` + admin `/adddream` video uploader and return morning tick coroutine.
 
     get_sleep_report(scope_id) — сегодняшний отчёт ночной консолидации, если бот его уже получил;
     get_draft_line() — строка о тексте, над которым работает Кристина;
     save_sleep_report(scope_id, report) — сохранить отчёт, если консолидация выполнена здесь
-    (чтобы фоновый цикл не повторил её в тот же день). Все три необязательны.
+    (чтобы фоновый цикл не повторил её в тот же день).
+    get_waking_scene(uid) — только подтверждённые детали общей сцены при пробуждении.
     """
 
     async def _dream_inputs(scope_id: str) -> tuple[Mapping[str, Any] | None, str]:
@@ -400,6 +412,7 @@ def register_dream_handlers(
             sleep_report=sleep_report,
             draft_line=draft_line,
             save_sleep_report=save_sleep_report,
+            get_waking_scene=get_waking_scene,
             consolidate_if_missing=may_consolidate(is_pro) if may_consolidate is not None else True,
         )
 
@@ -504,6 +517,7 @@ def register_dream_handlers(
                     sleep_report=sleep_report,
                     draft_line=draft_line,
                     save_sleep_report=save_sleep_report,
+                    get_waking_scene=get_waking_scene,
                     consolidate_if_missing=may_consolidate(is_pro) if may_consolidate is not None else True,
                 )
                 if teaser_only:
