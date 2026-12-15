@@ -8,6 +8,7 @@ import json
 import sqlite3
 import sys
 import tempfile
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -154,6 +155,45 @@ def test_morning_follows_the_users_local_time_when_known() -> None:
     assert not is_dream_morning(at_utc_7.replace(hour=10), {"counterparty_local_iso": "2026-12-01T15:30:00+05:30"}, **WINDOW)
     # битое значение — возвращаемся к окну по UTC
     assert is_dream_morning(at_utc_7, {"counterparty_local_iso": "не дата"}, **WINDOW)
+
+
+def test_trip_preserves_the_recipients_own_morning_and_daytime() -> None:
+    window = dict(WINDOW, home_timezone="Europe/Stockholm")
+    tokyo = {"agent_timezone": "Asia/Tokyo"}
+    # В Токио уже день, но у собеседника ещё утро.
+    assert is_dream_morning(MORNING, {**tokyo, "counterparty_local_iso": "2026-12-01T09:00:00+02:00"}, **window)
+    assert not is_dream_morning(MORNING, {**tokyo, "counterparty_local_iso": "2026-12-01T12:30:00+05:30"}, **window)
+    # У неё наступило утро следующего дня. У человека ещё вчера, в одном случае день, в другом ночь.
+    wake = MORNING.replace(hour=23)
+    assert is_dream_morning(wake, {**tokyo, "counterparty_local_iso": "2026-12-01T18:00:00-05:00"}, **window)
+    assert not is_dream_morning(wake, {**tokyo, "counterparty_local_iso": "2026-12-01T22:00:00-01:00"}, **window)
+    assert not is_dream_morning(wake + timedelta(hours=3), tokyo, **window)  # 11:00 в Токио
+    assert is_dream_morning(MORNING, {"agent_timezone": "Bad/Zone"}, **window)
+
+
+def test_automatic_dream_uses_the_trip_clock_only_for_the_pair_that_travelled(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def run() -> None:
+        async with Session(MORNING - timedelta(hours=10)) as s:
+            s.engine.apply_profile(replace(AI_COMPANION_PACK, scene_clock=True))
+            away, home = 501, 502
+            scope = f"companion:{hash_telegram_user(away)}"
+            turn = await s.say("warmth", 0.9, scope)
+            await s.brain.observe_scene(
+                scope, event_id=turn["event_id"], source="confirmed", agent_timezone="Asia/Tokyo",
+                facts=[{"subject": "pair", "relation": "place", "value": "tokyo"}],
+            )
+            await s.say("warmth", 0.9, f"companion:{hash_telegram_user(home)}")
+            env = _dream_setup(s, monkeypatch)
+            for uid in (away, home):
+                env.history.append(uid, "user", "вчерашняя реплика")
+            s.clock.advance(hours=9)  # 06:00 UTC, домашнее окно уже открыто, в Токио 15:00.
+            await env.tick()
+            assert [chat for chat, _ in env.app.sent] == [home]
+            s.clock.advance(hours=17)  # 23:00 UTC, в Токио 08:00 следующего дня.
+            await env.tick()
+            assert [chat for chat, _ in env.app.sent] == [home, away]
+
+    asyncio.run(run())
 
 
 def test_user_in_asia_gets_the_dream_when_kristina_wakes(monkeypatch: pytest.MonkeyPatch) -> None:

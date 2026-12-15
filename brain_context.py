@@ -252,7 +252,8 @@ def _background_line(fast: Mapping[str, Any], distance: bool) -> str:
 
 
 def _local_time(fast: Mapping[str, Any]) -> str:
-    moment = _parse_dt(fast.get("updated_at"))
+    # Время последней эмоции может на несколько часов отставать от текущего.
+    moment = _parse_dt(fast.get("local_now")) or _parse_dt(fast.get("updated_at"))
     tz_name = fast.get("timezone")
     if moment is None or not isinstance(tz_name, str):
         return ""

@@ -12,8 +12,10 @@ SleepConsolidationWorker ядра отдаёт DreamSeed: две доминир�
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from llm_json import one_line
 
@@ -21,7 +23,7 @@ from llm_json import one_line
 IMAGERY_THRESHOLD = 0.03
 # С какой яркости (vividness ядра, обычно 0.25–0.35) сон отмечается как особенно яркий.
 VIVID_FROM = 0.40
-# Дневные часы собеседника, в которые сон из общего окна по UTC его не потревожит.
+# Дневные часы собеседника, когда Кристина может поделиться сном после пробуждения.
 DAY_START = 8
 DAY_END = 20
 
@@ -118,25 +120,29 @@ def is_dream_morning(
     utc_end: int,
     local_start: int,
     local_end: int,
+    home_timezone: str | None = None,
 ) -> bool:
     """Подходящее ли сейчас время для утреннего сна этому собеседнику.
 
-    Общее окно по UTC — это утро Кристины («я только что проснулась»). Если ядро знает
-    часовой пояс собеседника, сон уходит:
-    - в его местное утро (local_start ≤ час < local_end), либо
-    - в общее окно по UTC, если у него в это время день (DAY_START ≤ час < DAY_END).
-    Второе условие нужно для Азии: там местное утро приходится на ночь Кристины, и без него
-    сон не уходил бы никогда. Ночь у собеседника и ночь у Кристины отсекает проверка тишины.
-    Если часовой пояс неизвестен, действует только окно по UTC, как раньше.
+    Дома и без надёжных данных об отъезде Кристина просыпается в прежнем окне по UTC.
+    В поездке действует утро по времени текущей сцены. Если известны часы собеседника,
+    подходит его собственное утро либо его день в момент пробуждения Кристины.
+    Последующая проверка тишины исключает ночь у любого из них.
     """
-    in_utc_window = utc_start <= now_utc.astimezone(timezone.utc).hour < utc_end
-    local_iso = world_ctx.get("counterparty_local_iso") if isinstance(world_ctx, Mapping) else None
+    agent_morning = utc_start <= now_utc.astimezone(timezone.utc).hour < utc_end
+    if not isinstance(world_ctx, Mapping):
+        return agent_morning
+    zone = world_ctx.get("agent_timezone")
+    if home_timezone and isinstance(zone, str) and zone != home_timezone:
+        with suppress(ZoneInfoNotFoundError, ValueError):
+            agent_morning = local_start <= now_utc.astimezone(ZoneInfo(zone)).hour < local_end
+    local_iso = world_ctx.get("counterparty_local_iso")
     if isinstance(local_iso, str) and local_iso:
         try:
             local_hour = datetime.fromisoformat(local_iso).hour
         except ValueError:
-            return in_utc_window
+            return agent_morning
         if local_start <= local_hour < local_end:
             return True
-        return in_utc_window and DAY_START <= local_hour < DAY_END
-    return in_utc_window
+        return agent_morning and DAY_START <= local_hour < DAY_END
+    return agent_morning

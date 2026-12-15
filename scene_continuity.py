@@ -9,8 +9,29 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MAX_PAIRS = 4
+
+# Только полное совпадение уже подтверждённого места. Для стран с несколькими
+# часовыми поясами нужен город. Склонённые формы встречаются после «в» и «на».
+_ZONE_BY_PLACE = {
+    name: zone
+    for zone, names in {
+        "Africa/Casablanca": (
+            "марокко", "марракеш", "марракеше", "марракэш", "марракэше",
+            "касабланка", "касабланку", "касабланке", "рабат", "рабате", "фес", "фесе",
+            "morocco", "marrakesh", "marrakech", "casablanca", "rabat",
+        ),
+        "Europe/Stockholm": ("стокгольм", "стокгольме", "швеция", "швецию", "швеции", "stockholm", "sweden"),
+        "Europe/Moscow": ("москва", "москву", "москве", "moscow"),
+        "Asia/Colombo": ("шри-ланка", "шри-ланке", "шри-ланку", "коломбо", "sri lanka", "colombo"),
+        "Asia/Tokyo": ("токио", "япония", "японии", "японию", "tokyo", "japan"),
+        "America/New_York": ("нью-йорк", "нью-йорке", "new york"),
+    }.items()
+    for name in names
+}
+
 _NAME = r"[А-ЯЁA-Z][а-яёa-z]{1,28}(?:-(?:на-)?[А-ЯЁA-Z][а-яёa-z]{1,24})?"
 _PLACE = rf"{_NAME}(?: {_NAME})?"
 # Только утверждение о совместном настоящем или состоявшемся перемещении.
@@ -91,6 +112,17 @@ class SceneContinuity:
                 remaining = tuple(p for p in state.distinct if p != previous)
                 state = replace(state, distinct=(*remaining, DistinctPair(a, b, source_id))[-MAX_PAIRS:])
         return state
+
+    def agent_timezone(self) -> str | None:
+        if self.place_source_id <= 0:
+            return None
+        zone = _ZONE_BY_PLACE.get(self.place.casefold())
+        if zone:
+            try:
+                ZoneInfo(zone)
+            except ZoneInfoNotFoundError:
+                return None
+        return zone
 
     def facts(self) -> dict[str, object]:
         """Проекция для модели без служебных идентификаторов."""

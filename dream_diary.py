@@ -93,7 +93,7 @@ SCENE_TAG_RE = re.compile(r"^\s*\[SCENE:\s*([a-zA-Z0-9_-]+)\s*\]\s*", re.IGNOREC
 DREAM_MORNING_UTC_START = int(os.getenv("DREAM_MORNING_UTC_START", "6"))  # 09:00 MSK
 DREAM_MORNING_UTC_END = int(os.getenv("DREAM_MORNING_UTC_END", "9"))      # 12:00 MSK
 PRO_DREAM_COOLDOWN_HOURS = int(os.getenv("PRO_DREAM_COOLDOWN_HOURS", "52"))
-# Если ядро знает часовой пояс собеседника, утро считается по его местному времени.
+# Местное утро собеседника и Кристины в поездке проверяется для каждого отдельно.
 DREAM_LOCAL_MORNING_START = int(os.getenv("DREAM_LOCAL_MORNING_START", "8"))
 DREAM_LOCAL_MORNING_END = int(os.getenv("DREAM_LOCAL_MORNING_END", "11"))
 
@@ -527,7 +527,7 @@ def register_dream_handlers(
                 else:
                     continue
 
-            # Утро — по местному времени собеседника, если ядро знает его часовой пояс.
+            # Путешествие Кристины сдвигает только её окно пробуждения.
             scope_id = f"companion:{hash_telegram_user(uid)}"
             world_ctx = None
             if engine is not None:
@@ -540,6 +540,7 @@ def register_dream_handlers(
                 utc_end=DREAM_MORNING_UTC_END,
                 local_start=DREAM_LOCAL_MORNING_START,
                 local_end=DREAM_LOCAL_MORNING_END,
+                home_timezone=getattr(getattr(engine, "profile", None), "timezone", None),
             ):
                 continue
 

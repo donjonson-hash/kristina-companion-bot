@@ -62,8 +62,25 @@ def cues(scope: str, text: str) -> list[str]:
     return list(labels)[:16]
 
 
-def _now(brain: Brain) -> datetime:
+def _home_now(brain: Brain) -> datetime:
     return brain.now().astimezone(ZoneInfo(brain.profile.timezone))
+
+
+async def _plan_zone(brain: Brain, scope: str) -> ZoneInfo:
+    """Снимок нужен только в момент, когда Кристина дала обещание."""
+    if getattr(brain.profile, "scene_clock", False):
+        try:
+            state = await brain.snapshot(scope)
+            return ZoneInfo(state["fast_state"]["timezone"])
+        except Exception as exc:  # noqa: BLE001 — при отказе бэкенда сохраняем план по домашним часам.
+            logger.warning("Using home timezone for a plan (%s)", type(exc).__name__)
+    return ZoneInfo(brain.profile.timezone)
+
+
+def _plan_day(home_now: datetime, zone: str | None) -> str:
+    """До появления часов сцены все даты планов считались в домашнем поясе."""
+    local = home_now.astimezone(ZoneInfo(zone)) if zone else home_now
+    return local.date().isoformat()
 
 
 def _place(scope: str, place: str) -> dict[str, str]:
@@ -91,25 +108,27 @@ class MemoryBridge:
                 CREATE TABLE IF NOT EXISTS memory_refs (
                     message_id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL,
                     event_id TEXT NOT NULL, kind TEXT NOT NULL,
-                    start INTEGER NOT NULL, size INTEGER NOT NULL, due TEXT,
+                    start INTEGER NOT NULL, size INTEGER NOT NULL, due TEXT, due_zone TEXT,
                     UNIQUE (user_id, event_id)
                 )
             """)
+            if "due_zone" not in {r[1] for r in db.execute("PRAGMA table_info(memory_refs)")}:
+                db.execute("ALTER TABLE memory_refs ADD COLUMN due_zone TEXT")
 
     @staticmethod
     def clear(db: sqlite3.Connection, uid: int) -> None:
         db.execute("DELETE FROM memory_refs WHERE user_id=?", (uid,))
 
     def _link(self, uid: int, message_id: int, event: str, kind: str, quote: str,
-              *, due: str | None = None) -> bool:
+              *, due: str | None = None, due_zone: str | None = None) -> bool:
         # Если за время запроса произошёл /clear, старого сообщения больше нет.
         role = "assistant" if kind in ("plan", "dream") else "user"
         with managed_connection(self.path) as db:
             result = db.execute("""
-                INSERT OR IGNORE INTO memory_refs(message_id,user_id,event_id,kind,start,size,due)
-                SELECT id,tg_user_id,?,?,instr(content,?),?,? FROM messages
+                INSERT OR IGNORE INTO memory_refs(message_id,user_id,event_id,kind,start,size,due,due_zone)
+                SELECT id,tg_user_id,?,?,instr(content,?),?,?,? FROM messages
                 WHERE tg_user_id=? AND id=? AND role=? AND instr(content,?)>0
-            """, (event, kind, quote, len(quote), due, uid, message_id, role, quote))
+            """, (event, kind, quote, len(quote), due, due_zone, uid, message_id, role, quote))
             return bool(result.rowcount)
 
     async def observe(
@@ -119,7 +138,10 @@ class MemoryBridge:
         if scene.place_source_id == mid or any(p.source_id == mid for p in scene.distinct):
             previous = (await brain.scene_memory(scope))["facts"]
             facts = []
+            clock = {}
             if scene.place_source_id == mid:
+                if getattr(brain.profile, "scene_clock", False) and (zone := scene.agent_timezone()):
+                    clock["agent_timezone"] = zone
                 place = _place(scope, scene.place)
                 for old in previous:
                     if (old["subject"], old["relation"]) == ("pair", "place") and old["value"] != place["value"]:
@@ -135,7 +157,7 @@ class MemoryBridge:
                                       "value": None, "replaces": old["event_id"]})
                 fresh = SceneContinuity(distinct=tuple(p for p in scene.distinct if p.source_id == mid))
                 facts.extend(_people(scope, fresh))
-            await brain.observe_scene(scope, event_id=event, source="confirmed", facts=facts)
+            await brain.observe_scene(scope, event_id=event, source="confirmed", facts=facts, **clock)
             return True
 
         fragment = text.strip()
@@ -176,25 +198,30 @@ class MemoryBridge:
         quote = capture_intention(text)
         if not quote:
             return
-        now = _now(brain)
-        day = now.date() + timedelta(days=1)
+        delivered = brain.now()
+        zone = await _plan_zone(brain, scope)
+        day = delivered.astimezone(zone).date() + timedelta(days=1)
         topic = _key(scope, quote)
         await brain.remember_intention(
             scope, reply_id=event, intention_id=f"plan:{event}", topic=topic,
             target={"subject": topic, "relation": "status", "value": "done"},
-            cues=cues(scope, quote), not_before=datetime.combine(day, time.min, now.tzinfo),
+            cues=cues(scope, quote), not_before=datetime.combine(day, time.min, zone),
         )
-        self._link(uid, mid, event, "plan", quote, due=day.isoformat())
+        self._link(uid, mid, event, "plan", quote, due=day.isoformat(), due_zone=zone.key)
 
     async def retire(self, brain: Brain, scope: str, uid: int, event: str) -> None:
         """Снять истёкшее напоминание при следующем входящем. Выполнение из времени не выводится."""
-        today = _now(brain).date().isoformat()
+        now = _home_now(brain)
         with managed_connection(self.path) as db:
-            rows = db.execute("SELECT event_id FROM memory_refs WHERE user_id=? AND due<?", (uid, today)).fetchall()
-        for row in rows:
+            rows = db.execute(
+                "SELECT event_id, due, due_zone FROM memory_refs WHERE user_id=? AND due IS NOT NULL", (uid,),
+            ).fetchall()
+        for plan_id, due, zone in rows:
+            if due >= _plan_day(now, zone):
+                continue
             try:
                 await brain.resolve_intention_memory(
-                    scope, intention_id=f"plan:{row[0]}", event_id=event, outcome="withdrawn",
+                    scope, intention_id=f"plan:{plan_id}", event_id=event, outcome="withdrawn",
                 )
             except Exception as exc:  # noqa: BLE001 — отказ одной записи не отключает чтение остальных
                 # Закрытие могло сохраниться в ядре до перезапуска бота.
@@ -203,10 +230,10 @@ class MemoryBridge:
                     logger.warning("Could not retire an expired reminder (%s)", type(exc).__name__)
                     continue
             with managed_connection(self.path) as db:
-                db.execute("DELETE FROM memory_refs WHERE user_id=? AND event_id=?", (uid, row[0]))
+                db.execute("DELETE FROM memory_refs WHERE user_id=? AND event_id=?", (uid, plan_id))
 
     def project(self, uid: int, scope: str, memory: dict[str, Any], scene: SceneContinuity,
-                today: str, *, exclude: str = "") -> dict[str, object]:
+                home_now: datetime, *, exclude: str = "") -> dict[str, object]:
         """Разрешаем только локальные источники той же пары, роли и категории."""
         result: dict[str, object] = {}
         collisions = {a["alias"] for a in memory["attention"]["ambiguous"]}
@@ -229,15 +256,15 @@ class MemoryBridge:
                 if trace["matched"] and set(trace["matched"]) <= collisions and trace["zone"] != "prospective":
                     continue
                 row = db.execute("""
-                    SELECT kind, substr(m.content,r.start,r.size), due
+                    SELECT kind, substr(m.content,r.start,r.size), due, due_zone
                     FROM memory_refs r JOIN messages m ON m.id=r.message_id AND m.tg_user_id=r.user_id
                     WHERE r.user_id=? AND r.event_id=?
                 """, (uid, trace["event_id"])).fetchone()
                 if not row:
                     continue
-                kind, quote, due = row
+                kind, quote, due, zone = row
                 label = types.get((trace["zone"], trace["source"], trace["channel"], kind))
-                if label and (due is None or due == today):
+                if label and (due is None or due == _plan_day(home_now, zone)):
                     result.setdefault(label, quote.strip().split("\n", 1)[0][:240] if kind == "dream" else quote)
         return result
 
@@ -253,7 +280,7 @@ class MemoryBridge:
             memory = await brain.recall_memory(scope, cues=labels, probe=[_place(scope, candidate)])
         elif memory is None:
             memory = await brain.recall_memory(scope, cues=labels)
-        data = self.project(uid, scope, memory, scene, _now(brain).date().isoformat(), exclude=exclude)
+        data = self.project(uid, scope, memory, scene, _home_now(brain), exclude=exclude)
         if candidate:
             probe = memory["probe"]
             evidence = probe["slots"][0]["evidence"]
