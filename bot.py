@@ -1,4 +1,4 @@
-"""Standalone SFW Soft-Flirt (18+) AI Companion Bot: 100% wired BrainEngine v1.5.2 + ElevenLabs (redirects fixed) + Dual-Model Appraisal + Pacing + Sleep Consolidation."""
+"""Kristina Affection — Telegram, Brain Core, дневник снов и доставка ответов."""
 
 from __future__ import annotations
 
@@ -50,6 +50,7 @@ from brain_context import (
     snapshot_for_prompt,
 )
 from companion_appraisal import Counterpart
+from companion_memory import MemoryBridge, cues
 from daily_marks import DRAFT_KEY, DailyMarks, previous_day, sleep_key, utc_day
 from dream_diary import DreamDiaryStore, register_dream_handlers
 from long_memory import (
@@ -110,6 +111,7 @@ BRAIN_STATE_DB = os.getenv("COMPANION_BRAIN_DB", str(DATA_DIR / "companion_brain
 # Самообучение ядра: ответы на её первые сообщения — награда, ночью ядро само усыпляет её и
 # учится на ней (один сон за ночь; дневник снов берёт его отчёт). 1 — включено.
 ADAPTIVE_LEARNING = os.getenv("COMPANION_ADAPTIVE_LEARNING", "0").strip().lower() in ("1", "true", "yes", "on")
+MEMORY_NEURONS = os.getenv("COMPANION_MEMORY_NEURONS", "1").strip().lower() in ("1", "true", "yes", "on")
 CHAT_HISTORY_DB = os.getenv("COMPANION_HISTORY_DB", str(DATA_DIR / "companion_history.db"))
 DREAM_DIARY_DB = os.getenv("COMPANION_DREAMS_DB", str(DATA_DIR / "companion_dreams.db"))
 TTS_FEATURE_ENABLED = os.getenv("TTS_FEATURE_ENABLED", "0") == "1"
@@ -170,6 +172,7 @@ class PersistentChatHistory:
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
         self.experience = ExperienceLog(db_path)
+        self.neurons = MemoryBridge(db_path)
         self._lock = threading.Lock()
         with self._lock, self._connect() as conn:
             conn.executescript(
@@ -210,7 +213,7 @@ class PersistentChatHistory:
         with self._lock, self._connect() as conn:
             return conn.execute("SELECT MAX(id) FROM messages WHERE tg_user_id=?", (tg_user_id,)).fetchone()[0] or 0
 
-    def delivered(self, user_id: int, content: str, receipt: Receipt) -> bool:
+    def delivered(self, user_id: int, content: str, receipt: Receipt) -> int | None:
         # Отложенная доставка после /clear не должна восстановить прошлый разговор.
         with self._lock, self._connect() as conn:
             cursor = conn.execute(
@@ -219,14 +222,18 @@ class PersistentChatHistory:
                 (content, self._timestamp(), user_id, receipt.incoming_id),
             )
             if not cursor.rowcount:
-                return False
+                return None
             self.experience.delivered(conn, user_id, int(cursor.lastrowid), receipt.focus)
-            return True
+            return int(cursor.lastrowid)
 
     def recent(self, tg_user_id: int, limit: int = HISTORY_MAX_TURNS) -> list[dict[str, str]]:
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT role, content FROM messages WHERE tg_user_id = ? ORDER BY id DESC LIMIT ?",
+                """SELECT m.role,
+                       CASE WHEN r.kind='dream' THEN '[Сон Кристины] ' || substr(m.content,r.start,r.size)
+                            ELSE m.content END AS content
+                   FROM messages m LEFT JOIN memory_refs r ON r.message_id=m.id AND r.user_id=m.tg_user_id
+                   WHERE m.tg_user_id=? ORDER BY m.id DESC LIMIT ?""",
                 (tg_user_id, limit),
             ).fetchall()
         return [{"role": r["role"], "content": r["content"]} for r in reversed(rows)]
@@ -235,8 +242,11 @@ class PersistentChatHistory:
         """Сообщения с id больше after_id, от старых к новым: (id, role, content, created_at ISO)."""
         with self._lock, self._connect() as conn:
             rows = conn.execute(
-                "SELECT id, role, content, created_at FROM messages WHERE tg_user_id = ? AND id > ? "
-                "ORDER BY id ASC LIMIT ?",
+                """SELECT m.id, CASE WHEN r.kind='dream' THEN 'dream' ELSE m.role END AS role,
+                       CASE WHEN r.kind='dream' THEN substr(m.content,r.start,r.size)
+                            ELSE m.content END AS content, m.created_at FROM messages m
+                   LEFT JOIN memory_refs r ON r.message_id=m.id AND r.user_id=m.tg_user_id
+                   WHERE m.tg_user_id=? AND m.id>? ORDER BY m.id ASC LIMIT ?""",
                 (tg_user_id, after_id, limit),
             ).fetchall()
         return [(int(r["id"]), str(r["role"]), str(r["content"]), str(r["created_at"])) for r in rows]
@@ -268,6 +278,7 @@ class PersistentChatHistory:
         with self._lock, self._connect() as conn:
             conn.execute("DELETE FROM messages WHERE tg_user_id = ?", (tg_user_id,))
             self.experience.clear(conn, tg_user_id)
+            self.neurons.clear(conn, tg_user_id)
 
     def is_tts_enabled(self, tg_user_id: int) -> bool:
         with self._lock, self._connect() as conn:
@@ -308,6 +319,7 @@ def _build_companion_profile() -> PersonaProfile:
             enable_slow_modes_in_decisions=True,
             language="ru",  # ядро 1.10+: строки состояния для LLM — по-русски
             adaptive_learning=ADAPTIVE_LEARNING,
+            memory_neurons=MEMORY_NEURONS,
         )
     return PersonaProfile(
         persona_id="kristina_affection",
@@ -316,6 +328,7 @@ def _build_companion_profile() -> PersonaProfile:
         enable_slow_modes_in_decisions=True,
         language="ru",
         adaptive_learning=ADAPTIVE_LEARNING,
+        memory_neurons=MEMORY_NEURONS,
     )
 
 
@@ -474,17 +487,71 @@ def _last_delivered_reply(user_id: int) -> int | None:
         return None
 
 
-async def _delivered(user_id: int, receipt: Receipt | None, reply: str) -> None:
+async def _memory_context(
+    user_id: int, *, tick: dict[str, Any] | None = None, incoming: tuple[int, str, str] | None = None,
+) -> dict[str, object]:
+    """Один снимок внимания. Утро и проактив не создают входящих событий."""
+    if not MEMORY_NEURONS or BRAIN is None:
+        return {}
+    scope = f"companion:{hash_telegram_user(user_id)}"
+    try:
+        scene = HISTORY.scene_snapshot(user_id, MEMORY.get(user_id)).continuity
+        previous = (tick or {}).get("memory")
+        labels: list[str] = []
+        exclude = ""
+        question = ""
+        if incoming is not None:
+            mid, event, text = incoming
+            if not tick or not tick.get("event_applied"):
+                return {}
+            labels = cues(scope, text)
+            exclude = event
+            question = text.strip()
+            changed = await HISTORY.neurons.observe(BRAIN, scope, user_id, mid, event, text, scene)
+            # Ядро активировало память до регистрации новой сцены.
+            if changed:
+                previous = None
+            await HISTORY.neurons.retire(BRAIN, scope, user_id, event)
+        elif previous is None or previous["attention"]["mode"] == "idle":
+            recent = HISTORY.recent(user_id, limit=10)
+            last = next((m["content"] for m in reversed(recent) if m["role"] == "user"), "")
+            labels = cues(scope, last)
+            if labels:
+                previous = None  # Поиск по последним словам после разрешения отправки, без второго тика.
+        return await HISTORY.neurons.context(
+            BRAIN, scope, user_id, scene, labels=labels, memory=previous, exclude=exclude, question=question,
+        )
+    except Exception:
+        logger.exception("Memory unavailable, keeping local continuity")
+        return {}
+
+
+async def _dream_delivered(user_id: int, message_id: int, text: str, automatic: bool) -> None:
+    scope = f"companion:{hash_telegram_user(user_id)}"
+    await HISTORY.neurons.dream(BRAIN if MEMORY_NEURONS else None, scope, user_id, message_id, text, automatic)
+
+
+async def _delivered(
+    user_id: int, receipt: Receipt | None, reply: str, *, accepted_proactive: str | None = None,
+) -> None:
     if receipt is None:
         return
     try:
-        if not HISTORY.delivered(user_id, reply, receipt):
+        generation = MEMORY.generation(user_id)
+        mid = HISTORY.delivered(user_id, reply, receipt)
+        if not mid or BRAIN is None:
             return
-        if BRAIN is not None and receipt.update_id is not None:
-            await BRAIN.record_assistant_reply(
-                scope_id=f"companion:{hash_telegram_user(user_id)}",
-                reply_id=f"reply:{receipt.update_id}", reply_text=reply, is_proactive=False,
+        scope = f"companion:{hash_telegram_user(user_id)}"
+        reply_id = accepted_proactive
+        if receipt.update_id is not None:
+            reply_id = f"reply:{receipt.update_id}"
+            recorded = await BRAIN.record_assistant_reply(
+                scope_id=scope, reply_id=reply_id, reply_text=reply, is_proactive=False,
             )
+            if recorded.get("accepted") is not True:
+                return
+        if MEMORY_NEURONS and reply_id and not receipt.synthetic and MEMORY.generation(user_id) == generation:
+            await HISTORY.neurons.plan(BRAIN, scope, user_id, mid, reply_id, reply)
     except Exception:
         logger.exception("Could not confirm delivered reply in history or brain")
 
@@ -674,8 +741,9 @@ async def _send_proactive_now(
     sys_prompt = await _persona_prompt(user_id, today) + _format_brain_context(
         state_snapshot, world_ctx, None, lines, user_id=user_id
     ) + init_note
+    recollection = await _memory_context(user_id, tick=tick)
     proactive_text = await _call_llm(
-        reply_messages(sys_prompt, recent, trigger, focus, thought),
+        reply_messages(sys_prompt, recent, trigger, focus, thought, recollection=recollection),
         max_tokens=2500,
     )
 
@@ -686,9 +754,10 @@ async def _send_proactive_now(
     if not current():
         return False
     # Проверка на повтор уже заданного вопроса — до отправки, а не после.
+    proactive_id = f"proactive:{time.time_ns()}"
     recorded = await BRAIN.record_assistant_reply(
         scope_id=scope_id,
-        reply_id=f"proactive:{int(time.time())}",
+        reply_id=proactive_id,
         reply_text=proactive_text,
         is_proactive=True,
     )
@@ -698,7 +767,8 @@ async def _send_proactive_now(
     if not current():
         return False
     await app_obj.bot.send_message(chat_id=user_id, text=proactive_text)
-    await _delivered(user_id, Receipt(position, focus), proactive_text)
+    await _delivered(user_id, Receipt(position, focus), proactive_text,
+                     accepted_proactive=proactive_id if recorded.get("accepted") is True else None)
     return True
 
 
@@ -936,7 +1006,8 @@ async def generate_reply(
 
     scope_id = f"companion:{hash_telegram_user(user_id)}"
     recent_history = HISTORY.recent(user_id, limit=HISTORY_MAX_TURNS)
-    incoming_id = HISTORY.append(user_id, "user", text)
+    spoken = transcript if transcript is not None else text
+    incoming_id = HISTORY.append(user_id, "user", spoken)
     memory = MEMORY.get(user_id)
     episodes: list[Episode] = []
     pending = DELIVERY.pending(chat_id if chat_id is not None else user_id)
@@ -954,16 +1025,21 @@ async def generate_reply(
             ingest_res, counterpart = await BRAIN.ingest_turn(
                 scope_id, f"tg:{update_id}", text, history=recent_history, state_lines=state_lines,
                 summary=memory.summary, episodes=[e.facts() for e in episodes],
+                memory_cues=cues(scope_id, spoken) if MEMORY_NEURONS and not synthetic else None,
             )
             world_ctx = await BRAIN.get_world_context(scope_id=scope_id)
         except Exception:
             logger.exception("BrainEngine ingest/world failed for scope=%s", scope_id)
 
     focus = None
+    recollection = {}
     if not synthetic:
+        recollection = await _memory_context(
+            user_id, tick=ingest_res, incoming=(incoming_id, f"tg:{update_id}", spoken),
+        )
         try:
             focus = HISTORY.experience.observe(
-                user_id, update_id, transcript if transcript is not None else text, episodes,
+                user_id, update_id, spoken, episodes,
                 counterpart, ingest_res, pending=pending, seen_reply=seen_reply,
             )
         except (sqlite3.Error, TypeError, ValueError):
@@ -975,12 +1051,12 @@ async def generate_reply(
     )
     messages = reply_messages(
         await _persona_prompt(user_id, today, memory=memory) + brain_block,
-        recent_history, text, focus, thought,
+        recent_history, text, focus, thought, recollection=recollection,
     )
     reply = await _call_llm(messages, max_tokens=2500)
 
     voice_tag = voice_tag_for(ingest_res, axis_baseline(BRAIN), counterpart.need if counterpart else "")
-    return reply, voice_tag, paced_delay_seconds(ingest_res, REPLY_PACING_SCALE), Receipt(incoming_id, focus, update_id)
+    return reply, voice_tag, paced_delay_seconds(ingest_res, REPLY_PACING_SCALE), Receipt(incoming_id, focus, update_id, synthetic=synthetic)
 
 
 def _deliver_paced(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, started: float, target_delay: float, send: Any) -> None:
@@ -1138,6 +1214,16 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lang = detect_user_lang(user.language_code)
         HISTORY.clear(user.id)
         MEMORY.clear(user.id)
+        if BRAIN is not None:
+            try:
+                await BRAIN.clear_expectations(f"companion:{hash_telegram_user(user.id)}")
+            except Exception:
+                logger.exception("Could not clear Brain Core memory")
+                await msg.reply_text(
+                    "История чата очищена. Очистку памяти ядра подтвердить не удалось."
+                    if lang == "ru" else "Chat history cleared. Could not confirm the Brain Core reset."
+                )
+                return
         await msg.reply_text("Контекст текущей сессии очищен." if lang == "ru" else "Current session context cleared.")
 
 
@@ -1344,6 +1430,9 @@ def main() -> None:
         get_sleep_report=_todays_sleep_report,
         save_sleep_report=_save_sleep_report,
         get_draft_line=_draft_line_for_dreams,
+        get_memory_context=_memory_context,
+        on_dream_delivered=_dream_delivered,
+        memory_generation=MEMORY.generation,
         get_waking_scene=lambda uid: HISTORY.scene_snapshot(uid, MEMORY.get(uid)).continuity.facts(),
         # С самообучением Pro-собеседников усыпляет ядро; бесплатным оно сердцебиение не ведёт,
         # и их сон по-прежнему консолидируется в момент рассказа.

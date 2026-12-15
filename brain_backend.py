@@ -19,6 +19,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
+from urllib.parse import quote
 
 from kristina_brain import AsyncSQLiteStateStore, BrainEngine, PersonaProfile
 from kristina_brain.artifacts import CreativeArtifact
@@ -129,12 +130,34 @@ class LocalBrain:
         state_lines: Sequence[str] = (),
         summary: str = "",
         episodes: Sequence[Mapping[str, str]] = (),
+        memory_cues: list[str] | None = None,
     ) -> tuple[dict[str, Any], Counterpart | None]:
         with appraisal_turn(state_lines, summary=summary, episodes=episodes) as turn:
             res = await self.engine.ingest_message(
-                scope_id=scope_id, event_id=event_id, user_input=text, history=history
+                scope_id=scope_id, event_id=event_id, user_input=text, history=history, memory_cues=memory_cues
             )
         return res, turn.counterpart
+
+    async def scene_memory(self, scope_id: str) -> dict[str, Any]:
+        return await self.engine.scene_memory(scope_id)
+
+    async def observe_scene(self, scope_id: str, **fields: Any) -> dict[str, Any]:
+        return await self.engine.observe_scene(scope_id, **fields)
+
+    async def recall_memory(self, scope_id: str, **fields: Any) -> dict[str, Any]:
+        return await self.engine.recall_memory(scope_id, **fields)
+
+    async def remember_intention(self, scope_id: str, **fields: Any) -> dict[str, Any]:
+        return await self.engine.remember_intention(scope_id, **fields)
+
+    async def resolve_intention_memory(self, scope_id: str, **fields: Any) -> dict[str, Any]:
+        return await self.engine.resolve_intention_memory(scope_id, **fields)
+
+    async def record_dream(self, scope_id: str, **fields: Any) -> dict[str, Any]:
+        return await self.engine.record_dream(scope_id, **fields)
+
+    async def clear_expectations(self, scope_id: str) -> dict[str, Any]:
+        return await self.engine.clear_expectations(scope_id)
 
     async def get_world_context(self, *, scope_id: str) -> dict[str, Any]:
         return await self.engine.get_world_context(scope_id=scope_id)
@@ -229,6 +252,7 @@ class CloudBrain:
     ) -> None:
         self.client = client  # brainengine.AsyncBrainEngine
         self._profile = profile
+        self._automatic_memory = False
         self.appraiser = appraiser
         self.life_store = life_store
         self.on_auto_sleep: SleepHook | None = None
@@ -239,10 +263,25 @@ class CloudBrain:
         return self._profile
 
     async def start(self) -> None:
+        from brainengine import BrainValidationError
+
         await self.life_store.initialize()
         # Характер Кристины — персонаж тенанта по умолчанию; запись идемпотентна.
         sheet = profile_to_dict(self._profile)
-        await self.client.set_character("__default__", sheet)
+        try:
+            await self.client.set_character("__default__", sheet)
+        except BrainValidationError as exc:
+            # Серверы до 1.18 отвергают новые поля. Не маскируем другие ошибки профиля.
+            if not exc.detail.startswith("Unknown character fields:") or "'memory_neurons'" not in exc.detail:
+                raise
+            sheet.pop("memory_neurons")
+            if not sheet["governor_in_decisions"] and not sheet["governor_axes"]:
+                for field in ("governor_in_decisions", "governor_axes"):
+                    if repr(field) in exc.detail:
+                        sheet.pop(field)
+            logger.warning("Older BrainEngine Cloud profile, automatic memory is unavailable")
+            await self.client.set_character("__default__", sheet)
+        self._automatic_memory = bool(sheet.get("memory_neurons"))
 
     async def shutdown(self) -> None:
         await self.client.aclose()
@@ -264,6 +303,7 @@ class CloudBrain:
         state_lines: Sequence[str] = (),
         summary: str = "",
         episodes: Sequence[Mapping[str, str]] = (),
+        memory_cues: list[str] | None = None,
     ) -> tuple[dict[str, Any], Counterpart | None]:
         with appraisal_turn(state_lines, summary=summary, episodes=episodes) as turn:
             appraisal = await self.appraiser.assess_event(text, history=history) if self.appraiser else None
@@ -281,8 +321,60 @@ class CloudBrain:
                 "environment_cue": appraisal.environment_cue,
             }
             fields = {k: v for k, v in fields.items() if v is not None}
-        res = await self.client.ingest(scope_id, text, event_id=event_id, **fields)
+        if memory_cues and self._automatic_memory and not self.client.public:
+            # В SDK 0.6.1 отсутствует аргумент memory_cues. Дополняем штатное тело,
+            # сохраняя валидацию, ключ, повтор по event_id и один запрос на ход.
+            from brainengine.client import _build_ingest_payload
+
+            body = _build_ingest_payload(scope_id, text, event_id=event_id, **fields)
+            body["memory_cues"] = memory_cues
+            res = await self.client._request("POST", "/v1/ingest", json_body=body, idempotent=True)
+        else:
+            res = await self.client.ingest(scope_id, text, event_id=event_id, **fields)
         return res, turn.counterpart
+
+    async def _memory_request(
+        self, method: str, route: str, scope_id: str, fields: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """До появления методов памяти в SDK 0.6 используем его же транспорт и ключ тенанта."""
+        from brainengine import BrainConfigError, BrainHTTPError
+
+        if self.client.public:
+            raise BrainConfigError("Companion memory needs a private tenant")
+        if not scope_id.strip() or scope_id.strip() in (".", ".."):
+            raise ValueError("Invalid scope_id")
+        path = f"/v1/{route}/{quote(scope_id.strip(), safe=':$_-.')}"
+        # Каждая запись расходует квоту. Повтор DELETE может стереть уже новую историю.
+        read_only = method == "GET" or route == "memory/recall"
+        try:
+            return await self.client._request(method, path, json_body=fields, idempotent=read_only)
+        except BrainHTTPError as exc:
+            if exc.status_code in (404, 405):
+                raise NotImplementedError(f"BrainEngine Cloud lacks {method} /v1/{route}") from exc
+            raise
+
+    async def scene_memory(self, scope_id: str) -> dict[str, Any]:
+        return await self._memory_request("GET", "scene", scope_id)
+
+    async def observe_scene(self, scope_id: str, **fields: Any) -> dict[str, Any]:
+        return await self._memory_request("POST", "scene", scope_id, fields)
+
+    async def recall_memory(self, scope_id: str, **fields: Any) -> dict[str, Any]:
+        return await self._memory_request("POST", "memory/recall", scope_id, fields)
+
+    async def remember_intention(self, scope_id: str, **fields: Any) -> dict[str, Any]:
+        if isinstance(fields.get("not_before"), datetime):
+            fields["not_before"] = fields["not_before"].isoformat()
+        return await self._memory_request("POST", "memory/intention", scope_id, fields)
+
+    async def resolve_intention_memory(self, scope_id: str, **fields: Any) -> dict[str, Any]:
+        return await self._memory_request("POST", "memory/resolve", scope_id, fields)
+
+    async def record_dream(self, scope_id: str, **fields: Any) -> dict[str, Any]:
+        return await self._memory_request("POST", "memory/dream", scope_id, fields)
+
+    async def clear_expectations(self, scope_id: str) -> dict[str, Any]:
+        return await self._memory_request("DELETE", "expectations", scope_id)
 
     async def get_world_context(self, *, scope_id: str) -> dict[str, Any]:
         state = await self.client.state(scope_id)
