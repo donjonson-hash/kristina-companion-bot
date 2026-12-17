@@ -2,6 +2,7 @@
 
 Routes:
   GET  /health               - Service health check
+  POST /checkout/lava        - Create a monthly Kristina Affection invoice
   POST /webhook/lava         - Unified Lava.top webhook (routes BrainEngine offers to BrainEngineLavaBridge,
                                known Affection products to B2C EntitlementStore)
   POST /webhook/brainengine  - Dedicated BrainEngine B2B Lava.top webhook endpoint
@@ -20,18 +21,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from activation_mail import start_mailer, valid_address
 from brainengine_lava_bridge import CLAIM_PORTAL_HTML, BrainEngineLavaBridge
 from kristina_sfw_billing import EntitlementStore, verify_lava_webhook_secret
+from lava_checkout import MAX_BODY, OFFER_ID, ORIGINS, PRODUCT_ID, Checkout
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("lava_webhook")
 
 WEBHOOK_SECRET = os.getenv("LAVA_WEBHOOK_SECRET", "")
-# Product and offer in site/index.html. Never grant Pro for an unrelated sale.
+# Product and monthly offer configured on the server. Never grant Pro for an unrelated sale.
 AFFECTION_IDS = {
     item.strip().lower() for item in os.getenv(
         "LAVA_AFFECTION_IDS",
-        "10bf0e6d-bf78-47ec-9867-700aab517aee,40ecb8fb-43d4-4588-b303-a3099b25be34",
+        f"{PRODUCT_ID},{OFFER_ID}",
     ).split(",") if item.strip()
 }
+CHECKOUT = Checkout(WEBHOOK_SECRET, AFFECTION_IDS)
 STORE = EntitlementStore()
 BRAIN_BRIDGE = BrainEngineLavaBridge()
 
@@ -55,9 +58,19 @@ class LavaWebhookHandler(BaseHTTPRequestHandler):
             return xff
         return str(self.client_address[0]) if self.client_address else "unknown"
 
-    def _send_json(self, status_code: int, body: dict) -> None:
+    def _send_json(self, status_code: int, body: dict, *, checkout: bool = False) -> None:
         encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
         self.send_response(status_code)
+        if checkout:
+            self.send_header("Vary", "Origin")
+            origin = self.headers.get("Origin")
+            if origin in ORIGINS:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            if status_code in (409, 429):
+                self.send_header("Retry-After", "20" if status_code == 409 else "60")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
@@ -72,17 +85,51 @@ class LavaWebhookHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_OPTIONS(self) -> None:
+        if self.path != "/checkout/lava":
+            self._send_json(404, {"error": "not_found"})
+        elif (self.headers.get("Origin") not in ORIGINS
+              or self.headers.get("Access-Control-Request-Method") != "POST"):
+            self._send_json(403, {"error": "forbidden"}, checkout=True)
+        else:
+            self._send_json(200, {}, checkout=True)
+
+    def _checkout(self) -> tuple[int, dict]:
+        if self.headers.get("Origin") not in ORIGINS:
+            return 403, {"error": "forbidden"}
+        if self.headers.get_content_type() != "application/json":
+            return 415, {"error": "expected_json"}
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) != 1:
+            return 400, {"error": "invalid_length"}
+        try:
+            length = int(self.headers["Content-Length"])
+            if not 0 < length <= MAX_BODY:
+                return 413, {"error": "invalid_size"}
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                return 400, {"error": "short_body"}
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError):
+            return 400, {"error": "invalid_json"}
+        return CHECKOUT.start(data, self._client_ip())
+
+    def do_GET(self) -> None:
         clean_path = self.path.split("?", 1)[0].rstrip("/")
         if clean_path == "/health":
-            self._send_json(200, {"ok": True, "service": "kristina-lava-webhook", "b2b_bridge": True})
+            self._send_json(200, {
+                "ok": True, "service": "kristina-lava-webhook", "b2b_bridge": True,
+                "checkout_ready": CHECKOUT.ready,
+            })
             return
         if clean_path == "/brainengine/claim":
             self._send_html(200, CLAIM_PORTAL_HTML)
             return
         self._send_json(404, {"error": "not_found"})
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
+        if self.path == "/checkout/lava":
+            self._send_json(*self._checkout(), checkout=True)
+            return
         clean_path = self.path.split("?", 1)[0].rstrip("/")
 
         if clean_path == "/brainengine/claim":
@@ -176,7 +223,7 @@ class LavaWebhookHandler(BaseHTTPRequestHandler):
                     product_title=product_title,
                     plan=matched_b2b_plan,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - isolate the B2B control plane
                 logger.error("BrainEngine B2B webhook error (%s): %s", event_id, exc)
                 self._send_json(502, {"error": "control_plane_provisioning_failed", "detail": str(exc)})
                 return
@@ -218,7 +265,7 @@ class LavaWebhookHandler(BaseHTTPRequestHandler):
         logger.info("Processed B2C Lava webhook type=%s result=%s", event_type, result["status"])
         self._send_json(200, {"status": result["status"]})
 
-    def log_message(self, format: str, *args) -> None:  # noqa: A002
+    def log_message(self, format: str, *args) -> None:
         logger.debug(format, *args)
 
 

@@ -4,9 +4,30 @@
 
 ## Перед включением
 
-1. Сверьте ID продукта и предложения в кабинете Lava.top с `LAVA_AFFECTION_IDS` в [.env.example](../.env.example). Значения по умолчанию взяты из ссылок на [сайте](../site/index.html). В переменной перечисляются допустимые ID через запятую. Не добавляйте туда другие продукты. Уведомления с незнакомыми ID получают ответ `ignored`.
+1. Сверьте ID продукта и предложения в кабинете Lava.top с `LAVA_AFFECTION_IDS` в [.env.example](../.env.example). Значения по умолчанию заданы в [lava_checkout.py](../lava_checkout.py). В переменной перечисляются допустимые ID через запятую. Не добавляйте туда другие продукты. Уведомления с незнакомыми ID получают ответ `ignored`.
 2. Проверьте подписку на события `payment.success` и `subscription.recurring.payment.success` по HTTPS на `/webhook/lava`. Ключ заголовка `X-Api-Key` должен совпадать с `LAVA_WEBHOOK_SECRET`. См. [инструкцию Lava.top](https://developers.lava.top/ru). Требуются ID контракта и email покупателя. Редирект из браузера не даёт права на Pro.
 3. Убедитесь, что приёмник и бот используют одну базу `KRISTINA_ENTITLEMENTS_DB` и что `COMPANION_BOT_USERNAME=kristinaffection_bot`. Замените старую заглушку `your_companion_bot`, если она осталась.
+
+## Счета для сайта через API
+
+Сначала обновите сервер, затем публикуйте форму. Без ключа старые вебхуки продолжают работать, а создание счетов возвращает HTTP 503. Для действующей конфигурации Resend шаги настройки Gmail можно пропустить.
+
+1. Обновите код в `/opt/kristina-companion-bot` вместе с `lava_checkout.py` и `lava_webhook_server.py`. Убедитесь, что сайт может обращаться к `/checkout/lava` на том же сервере, что и `/webhook/lava`. Прокси должен пропускать POST и OPTIONS без перенаправления и устанавливать достоверный IP клиента.
+2. На ноутбуке выполните `bash deploy/setup-lava-checkout.sh` из обновлённой копии проекта. Потребуется SSH-профиль `kristina-prod`. Введите полный ключ из [интеграций Lava.top](https://app.lava.top/integrations/public-api), к которому подключён основной вебхук Kristina. Исходящим запросам нужен отдельный `LAVA_API_KEY`. Оставьте `LAVA_WEBHOOK_SECRET` и настройки Resend без изменений.
+3. После ввода `CHECKOUT` скрипт проверит месячный тариф в каталоге через `GET /api/v2/products`. Если тариф найден, скрипт сохранит ключ в `/etc/kristina-lava-checkout.env` (root, 0600), подключит его через `95-lava-checkout.conf` только к `kristina-lava-webhook` и перезапустит сервис. При сбое проверки запуска скрипт откатит свои настройки.
+4. Проверьте внешний маршрут без создания счёта. Ожидаются `checkout_ready=true`, HTTP 200 для OPTIONS и заголовок `Access-Control-Allow-Origin: https://kristinaffection.love`. Готовность в health означает, что загружена локальная конфигурация. Доступ к каталогу не гарантирует успешный платёж.
+
+```bash
+curl -fsS https://lava.kristinaffection.love/health
+curl -i -X OPTIONS https://lava.kristinaffection.love/checkout/lava \
+  -H 'Origin: https://kristinaffection.love' \
+  -H 'Access-Control-Request-Method: POST' \
+  -H 'Access-Control-Request-Headers: content-type'
+```
+
+После публикации формы сайт передаёт email, валюту, язык, способ оплаты и необязательный промокод. Сервер выбирает месячное предложение и вызывает [POST /api/v3/invoice](https://gate.lava.top/docs). Сумму определяет Lava.top. Для карт используется провайдер по умолчанию, PayPal доступен в форме только для USD и EUR. Ограничения одного процесса составляют 6 одновременных запросов, 8 попыток в минуту с одного IP и 90 суммарно. Повторная попытка с тем же email блокируется на 20 секунд.
+
+При проверке покупки сверьте валюту и сумму до подтверждения. После успешной оплаты проверьте событие `payment.success`, запись `created`, доставку письма в Resend и активацию в Telegram. После отказа карты письмо и доступ не выдаются. При откате сначала верните прежнюю версию сайта, затем отключите подключение файла ключа через `95-lava-checkout.conf`, выполните `sudo systemctl daemon-reload` и `sudo systemctl restart kristina-lava-webhook`. Сохраните настройки входящих событий и почты.
 
 ### Настройка Gmail на kristina-prod
 
@@ -49,7 +70,7 @@ sudo journalctl -u kristina-lava-webhook --since "10 min ago" --no-pager | grep 
 Для проверки без списания запустите тесты в окружении разработки.
 
 ```bash
-python -m pytest -q tests/test_activation*.py tests/test_billing.py tests/test_lava_alert_isolation.py
+python -m pytest -q tests/test_lava_checkout.py tests/test_activation*.py tests/test_billing.py tests/test_lava_alert_isolation.py
 ```
 
 При следующей подтверждённой продаже проверьте `result=created`, затем `Activation SMTP accepted`, получение письма и статус Pro после нажатия «Запустить». SMTP подтверждает приём письма почтовым сервером. Попадание во входящие нужно проверять отдельно.
