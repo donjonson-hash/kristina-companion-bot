@@ -224,7 +224,7 @@
                 <span data-i18n="pro_badge" class="rounded-full bg-amber-400/20 px-3 py-0.5 text-xs font-semibold text-amber-200">Рекуррентная подписка</span>
               </div>
               <div class="mt-3 flex items-baseline gap-2">
-                <span class="font-serif-display text-4xl font-bold text-white" id="pro-price">$12</span>
+                <span class="font-serif-display text-4xl font-bold text-white" id="pro-price">≈ $12</span>
                 <span data-i18n="pro_period" class="text-sm text-zinc-300">/ месяц</span>
               </div>
               <p data-i18n="pro_desc" class="mt-3 text-sm text-zinc-200">Для полноценного ежедневного общения без обрывов на самом интересном месте.</p>
@@ -240,7 +240,7 @@
                 Оформить Pro через Lava.top
               </button>
               <p data-i18n="pro_note" class="mt-3 text-center text-xs text-zinc-400">
-                Оплата картой (Visa, Mastercard, МИР) через Lava.top (Lavalane LTD). Отмена подписки в любой момент.
+                Точную сумму и доступные способы оплаты покажет Lava.top. Автопродление можно отключить в любой момент.
               </p>
             </div>
           </div>
@@ -255,7 +255,7 @@
         <div class="py-5">
           <h3 data-i18n="faq_q1" class="text-base font-semibold text-white">Как активируется Pro-доступ после оплаты на Lava.top?</h3>
           <p data-i18n="faq_a1" class="mt-2 text-sm leading-relaxed text-zinc-300">
-            После первой оплаты мы отправим одноразовую ссылку на email, указанный на Lava.top. Откройте её в своём аккаунте Telegram и нажмите «Запустить». Если письма нет, проверьте папку «Спам» или напишите на aiagent2046@gmail.com. Повторно оплачивать подписку не нужно.
+            После первой оплаты мы отправим одноразовую ссылку на email, указанный при оформлении подписки. Откройте её в своём аккаунте Telegram и нажмите «Запустить». Если письма нет, проверьте папку «Спам» или напишите на support@kristinaffection.love. Повторно оплачивать подписку не нужно.
           </p>
         </div>
         <div class="py-5">
@@ -267,7 +267,7 @@
         <div class="py-5">
           <h3 data-i18n="faq_q3" class="text-base font-semibold text-white">На каких языках общается Кристина и как отменить подписку?</h3>
           <p data-i18n="faq_a3" class="mt-2 text-sm leading-relaxed text-zinc-300">
-            Кристина свободно общается и понимает голосовые на английском, русском и десятках других языков. Отменить автопродление можно в любой момент в личном кабинете Lava.top или по почте aiagent2046@gmail.com.
+            Кристина свободно общается и понимает голосовые на английском, русском и десятках других языков. Отменить автопродление можно в любой момент в личном кабинете Lava.top или по почте support@kristinaffection.love.
           </p>
         </div>
       </div>
@@ -281,7 +281,7 @@
         <div class="font-semibold text-zinc-200">Kristina Affection · AI Companion (18+, SFW Only)</div>
         <div class="mt-1 text-xs text-zinc-500">
           <span data-i18n="footer_billing">Оплата и биллинг обрабатываются через Lava.top (Lavalane LTD). Поддержка:</span>
-          <a href="mailto:aiagent2046@gmail.com" class="text-zinc-300 hover:text-white underline">aiagent2046@gmail.com</a>
+          <a href="mailto:support@kristinaffection.love" class="text-zinc-300 hover:text-white underline">support@kristinaffection.love</a>
         </div>
       </div>
       <div class="flex flex-wrap gap-5 text-xs">
@@ -294,19 +294,46 @@
   </footer>
 
   <!-- Checkout Modal -->
-  <div id="checkout-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
-    <div class="glass-panel relative w-full max-w-md rounded-3xl p-6 sm:p-8 shadow-2xl">
+  <div id="checkout-modal" role="dialog" aria-modal="true" aria-labelledby="checkout-title" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+    <div class="glass-panel relative max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-3xl p-6 sm:p-8 shadow-2xl">
       <button type="button" id="close-checkout-btn" class="absolute right-5 top-5 rounded-full p-1.5 text-zinc-400 hover:bg-white/10 hover:text-white" aria-label="Close">✕</button>
       <div class="text-xs font-semibold uppercase tracking-wider text-amber-300">Lava.top Checkout · 18+ SFW</div>
-      <h3 data-i18n="modal_title" class="font-serif-display mt-2 text-2xl font-bold text-white">Оформление Kristina Pro</h3>
+      <h3 id="checkout-title" data-i18n="modal_title" class="font-serif-display mt-2 text-2xl font-bold text-white">Оформление Kristina Pro</h3>
       <p class="mt-2 text-sm text-zinc-300">
-        <span data-i18n="modal_plan_prefix">Тариф:</span>
-        <strong id="modal-price-label" class="text-white">$12 / month</strong>
+        <span data-i18n="modal_plan_prefix">Ежемесячная подписка</span> ·
+        <strong id="modal-price-label" class="text-white">≈ $12 (USD)</strong>
       </p>
 
-      <div class="mt-5 space-y-4">
+      <p data-i18n="modal_price_note" class="mt-1 text-xs leading-relaxed text-zinc-400">Точную сумму вы увидите на Lava.top до подтверждения оплаты.</p>
+
+      <form id="checkout-form" method="post" novalidate class="mt-5 space-y-4">
+        <div>
+          <label for="checkout-email" data-i18n="modal_email" class="block text-sm font-medium text-zinc-100">Email для активации Pro</label>
+          <input id="checkout-email" type="email" autocomplete="email" inputmode="email" autocapitalize="none" spellcheck="false"
+                 maxlength="254" required aria-describedby="checkout-email-hint" placeholder="you@example.com"
+                 class="mt-2 block w-full rounded-xl border border-white/20 bg-black/30 px-3 py-2.5 text-base text-white placeholder:text-zinc-500 focus:border-amber-300 focus:outline-none focus:ring-1 focus:ring-amber-300">
+          <p id="checkout-email-hint" data-i18n="modal_email_hint" class="mt-2 text-xs leading-relaxed text-zinc-300">После первой оплаты на этот адрес придёт одноразовая ссылка для активации в Telegram.</p>
+        </div>
+        <fieldset id="checkout-method">
+          <legend data-i18n="modal_method" class="text-sm font-medium text-zinc-100">Способ оплаты</legend>
+          <div class="mt-2 grid grid-cols-2 gap-2 text-sm text-zinc-100">
+            <label class="flex cursor-pointer items-center gap-2 rounded-xl border border-white/20 px-3 py-2.5 has-[:checked]:border-amber-300">
+              <input type="radio" name="method" value="card" checked class="accent-amber-400">
+              <span data-i18n="modal_card">Карта</span>
+            </label>
+            <label class="flex cursor-pointer items-center gap-2 rounded-xl border border-white/20 px-3 py-2.5 has-[:checked]:border-amber-300">
+              <input type="radio" name="method" value="paypal" class="accent-amber-400">
+              PayPal
+            </label>
+          </div>
+        </fieldset>
+        <div>
+          <label for="checkout-promo" data-i18n="modal_promo" class="block text-sm font-medium text-zinc-100">Промокод, если есть</label>
+          <input id="checkout-promo" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64"
+                 class="mt-2 block w-full rounded-xl border border-white/20 bg-black/30 px-3 py-2.5 text-base text-white focus:border-amber-300 focus:outline-none focus:ring-1 focus:ring-amber-300">
+        </div>
         <label class="flex items-start gap-3 text-xs leading-relaxed text-zinc-300 cursor-pointer">
-          <input type="checkbox" id="age-check" class="mt-0.5 h-4 w-4 rounded border-white/20 bg-zinc-900 accent-amber-400">
+          <input type="checkbox" id="age-check" required class="mt-0.5 h-4 w-4 shrink-0 rounded border-white/20 bg-zinc-900 accent-amber-400">
           <span>
             <span data-i18n="modal_age_prefix">Мне уже исполнилось 18 лет, и я соглашаюсь с</span>
             <button type="button" data-legal="terms" data-i18n="modal_terms_link" class="legal-btn text-amber-300 underline">Условиями использования</button>
@@ -314,12 +341,12 @@
           </span>
         </label>
 
-        <div id="checkout-feedback" class="hidden rounded-xl border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-100"></div>
+        <div id="checkout-feedback" role="alert" class="hidden break-words rounded-xl border border-amber-400/30 bg-amber-400/10 p-3 text-xs text-amber-100"></div>
 
-        <button type="button" id="proceed-lava-btn" data-i18n="modal_pay_btn" class="inline-flex w-full items-center justify-center rounded-full bg-amber-400 px-6 py-3 text-sm font-semibold text-zinc-950 transition hover:bg-amber-300">
+        <button type="submit" id="proceed-lava-btn" data-i18n="modal_pay_btn" class="disabled:cursor-wait disabled:opacity-70 inline-flex w-full items-center justify-center rounded-full bg-amber-400 px-6 py-3 text-sm font-semibold text-zinc-950 transition hover:bg-amber-300">
           Перейти к оплате на Lava.top
         </button>
-      </div>
+      </form>
     </div>
   </div>
 
@@ -333,16 +360,11 @@
   </div>
 
   <script>
-    const LAVA_OFFER_URLS = {
-      USD: "https://app.lava.top/products/10bf0e6d-bf78-47ec-9867-700aab517aee/40ecb8fb-43d4-4588-b303-a3099b25be34?currency=USD",
-      EUR: "https://app.lava.top/products/10bf0e6d-bf78-47ec-9867-700aab517aee/40ecb8fb-43d4-4588-b303-a3099b25be34?currency=EUR",
-      RUB: "https://app.lava.top/products/10bf0e6d-bf78-47ec-9867-700aab517aee/40ecb8fb-43d4-4588-b303-a3099b25be34?currency=RUB"
-    };
-
+    const CHECKOUT_URL = "https://lava.kristinaffection.love/checkout/lava";
     const PRICES = {
-      USD: { free: "$0", pro: "$12", label_ru: "$12 / месяц (USD)", label_en: "$12 / month (USD, cancel anytime)" },
-      EUR: { free: "€0", pro: "€11", label_ru: "€11 / месяц (EUR)", label_en: "€11 / month (EUR, cancel anytime)" },
-      RUB: { free: "0 ₽", pro: "1 190 ₽", label_ru: "1 190 ₽ / месяц (RUB)", label_en: "1,190 RUB / month (cancel anytime)" }
+      USD: { free: "$0", pro: "≈ $12" },
+      EUR: { free: "€0", pro: "€11" },
+      RUB: { free: "0 ₽", pro: "≈ 980 ₽" }
     };
 
     const I18N = {
@@ -393,17 +415,32 @@
         pro_b3: "Proactive messages (Kristina reaches out first)",
         pro_b4: "Telegram activation link sent by email",
         pro_btn: "Subscribe to Pro via Lava.top",
-        pro_note: "Secure card checkout (Visa, Mastercard) processed by Lava.top (Lavalane LTD). Cancel anytime.",
+        pro_note: "Lava.top shows the final price and available payment methods before you pay. Cancel auto-renewal anytime.",
         faq_title: "Frequently Asked Questions",
         faq_q1: "How is Pro activated on Telegram after paying on Lava.top?",
-        faq_a1: "After your first payment is confirmed, we send a one-time link to the email you used at checkout. Open it in your Telegram account and tap Start. If the email is missing, check spam or contact aiagent2046@gmail.com. You do not need to pay again.",
+        faq_a1: "After your first payment is confirmed, we send a one-time link to the email you used at checkout. Open it in your Telegram account and tap Start. If the email is missing, check spam or contact support@kristinaffection.love. You do not need to pay again.",
         faq_q2: "Does the bot generate explicit 18+ / NSFW content?",
         faq_a2: "No. Kristina Affection is strictly SFW (Safe For Work) — focused on emotional warmth, witty banter, and tasteful romantic intrigue without pornography or explicit descriptions. The 18+ gate ensures adult-only access.",
         faq_q3: "Which languages does Kristina speak and how do I cancel?",
-        faq_a3: "Kristina chats and transcribes voice messages in English, Russian, and dozens of major languages automatically. You can cancel auto-renewal anytime in your Lava.top account or by emailing aiagent2046@gmail.com.",
+        faq_a3: "Kristina chats and transcribes voice messages in English, Russian, and dozens of major languages automatically. You can cancel auto-renewal anytime in your Lava.top account or by emailing support@kristinaffection.love.",
         footer_billing: "Payments & recurring billing processed via Lava.top (Lavalane LTD). Support:",
         modal_title: "Subscribe to Kristina Pro",
-        modal_plan_prefix: "Plan:",
+        modal_plan_prefix: "Monthly subscription",
+        modal_price_note: "You’ll see the final amount on Lava.top before confirming payment.",
+        modal_email: "Email for Pro activation",
+        modal_email_hint: "After your first payment, we’ll send a one-time Telegram activation link to this address.",
+        modal_method: "Payment method",
+        modal_card: "Card",
+        modal_promo: "Promo code (optional)",
+        checkout_invalid: "Check your email address and promo code. If you don’t have a code, leave it blank.",
+        checkout_conflict: "There’s already a checkout in progress. Please wait before trying again.",
+        checkout_loading: "Preparing checkout…",
+        checkout_email_error: "Enter a valid email address to receive your activation link.",
+        checkout_rate_error: "Too many attempts. Please wait a few minutes before trying again.",
+        checkout_unavailable: "Checkout is temporarily unavailable. Please try again later or contact support@kristinaffection.love.",
+        checkout_provider_error: "We couldn’t get a payment link from Lava.top. Please try again later.",
+        checkout_timeout: "Checkout timed out. Please check your connection and try again.",
+        checkout_error: "Unable to open checkout. Please try again or contact support@kristinaffection.love.",
         modal_age_prefix: "I confirm I am 18 years or older and agree to the",
         modal_terms_link: "Terms of Service",
         modal_age_suffix: "and the strictly SFW AI companion guidelines.",
@@ -444,24 +481,24 @@
           privacy: {
             title: "Privacy Policy",
             paragraphs: [
-              "1. We store your Telegram account identifier, conversation context and subscription status. We use the email provided by Lava.top to manage your subscription and send the activation link through our email provider.",
+              "1. We store your Telegram account identifier, conversation context and subscription status. We share your checkout email with Lava.top to create the invoice. We use this address to manage your subscription and send the activation link through Resend.",
               "2. Payment Security: We never see or store your card details. All transactions are processed by Lava.top (Lavalane LTD).",
-              "3. Data Deletion: Clear session history anytime via /clear inside the bot or request full erasure at aiagent2046@gmail.com."
+              "3. Data Deletion: Clear session history anytime via /clear inside the bot or request full erasure at support@kristinaffection.love."
             ]
           },
           refunds: {
             title: "Refund & Cancellation Policy",
             paragraphs: [
-              "1. Cancellation: Cancel monthly auto-renewal anytime from your Lava.top dashboard or by emailing aiagent2046@gmail.com. Pro access remains active through the paid billing cycle.",
+              "1. Cancellation: Cancel monthly auto-renewal anytime from your Lava.top dashboard or by emailing support@kristinaffection.love. Pro access remains active through the paid billing cycle.",
               "2. Refunds: If Pro access fails to activate due to a technical issue on our side and support cannot resolve it within 48 hours, we issue a full refund within 7 calendar days of purchase.",
-              "3. Contact: Email aiagent2046@gmail.com with your checkout email and transaction date."
+              "3. Contact: Email support@kristinaffection.love with your checkout email and transaction date."
             ]
           },
           support: {
             title: "Support & Contact",
             paragraphs: [
               "Need help activating Kristina Pro, managing your subscription, or using @kristinaffection_bot?",
-              "Support Email: aiagent2046@gmail.com (response within 24 hours).",
+              "Support Email: support@kristinaffection.love (response within 24 hours).",
               "Telegram Bot: https://t.me/kristinaffection_bot"
             ]
           }
@@ -514,17 +551,32 @@
         pro_b3: "Проактивные сообщения (Кристина сама пишет первой)",
         pro_b4: "Ссылка для активации в Telegram придёт на email",
         pro_btn: "Оформить Pro через Lava.top",
-        pro_note: "Оплата картой (Visa, Mastercard, МИР) через Lava.top (Lavalane LTD). Отмена подписки в любой момент.",
+        pro_note: "Точную сумму и доступные способы оплаты покажет Lava.top. Автопродление можно отключить в любой момент.",
         faq_title: "Частые вопросы",
         faq_q1: "Как активируется Pro-доступ после оплаты на Lava.top?",
-        faq_a1: "После первой оплаты мы отправим одноразовую ссылку на email, указанный на Lava.top. Откройте её в своём аккаунте Telegram и нажмите «Запустить». Если письма нет, проверьте папку «Спам» или напишите на aiagent2046@gmail.com. Повторно оплачивать подписку не нужно.",
+        faq_a1: "После первой оплаты мы отправим одноразовую ссылку на email, указанный при оформлении подписки. Откройте её в своём аккаунте Telegram и нажмите «Запустить». Если письма нет, проверьте папку «Спам» или напишите на support@kristinaffection.love. Повторно оплачивать подписку не нужно.",
         faq_q2: "Есть ли в боте откровенный 18+ / NSFW контент?",
         faq_a2: "Нет. Сервис работает строго в формате SFW (Safe For Work) — это тёплое общение, эмоциональная поддержка и мягкий романтический флирт без порнографии и откровенных описаний. Возрастное ограничение 18+ действует для соблюдения правил безопасного общения.",
         faq_q3: "На каких языках общается Кристина и как отменить подписку?",
-        faq_a3: "Кристина свободно общается и понимает голосовые на русском, английском и десятках других языков. Отменить автопродление можно в любой момент в личном кабинете Lava.top или по почте aiagent2046@gmail.com.",
+        faq_a3: "Кристина свободно общается и понимает голосовые на русском, английском и десятках других языков. Отменить автопродление можно в любой момент в личном кабинете Lava.top или по почте support@kristinaffection.love.",
         footer_billing: "Оплата и биллинг обрабатываются через Lava.top (Lavalane LTD). Поддержка:",
         modal_title: "Оформление Kristina Pro",
-        modal_plan_prefix: "Тариф:",
+        modal_plan_prefix: "Ежемесячная подписка",
+        modal_price_note: "Точную сумму вы увидите на Lava.top до подтверждения оплаты.",
+        modal_email: "Email для активации Pro",
+        modal_email_hint: "После первой оплаты на этот адрес придёт одноразовая ссылка для активации в Telegram.",
+        modal_method: "Способ оплаты",
+        modal_card: "Карта",
+        modal_promo: "Промокод, если есть",
+        checkout_invalid: "Проверьте email и промокод. Если промокода нет, оставьте поле пустым.",
+        checkout_conflict: "Оформление уже началось. Подождите перед следующей попыткой.",
+        checkout_loading: "Готовим страницу оплаты…",
+        checkout_email_error: "Укажите действующий email для получения ссылки активации.",
+        checkout_rate_error: "Слишком много попыток. Повторите через несколько минут.",
+        checkout_unavailable: "Оплата временно недоступна. Попробуйте позже или напишите на support@kristinaffection.love.",
+        checkout_provider_error: "Не удалось получить ссылку на оплату от Lava.top. Попробуйте позже.",
+        checkout_timeout: "Сервер не ответил вовремя. Проверьте соединение и попробуйте ещё раз.",
+        checkout_error: "Не удалось открыть оплату. Попробуйте ещё раз или напишите на support@kristinaffection.love.",
         modal_age_prefix: "Мне уже исполнилось 18 лет, и я соглашаюсь с",
         modal_terms_link: "Условиями использования",
         modal_age_suffix: "и форматом SFW-общения с ИИ-компаньоном.",
@@ -565,24 +617,24 @@
           privacy: {
             title: "Privacy Policy (Политика конфиденциальности)",
             paragraphs: [
-              "1. Мы храним идентификатор аккаунта Telegram, историю переписки и статус подписки. Email, полученный от Lava.top, используем для учёта подписки и отправки ссылки активации через почтовый сервис.",
+              "1. Мы храним идентификатор аккаунта Telegram, историю переписки и статус подписки. Электронный адрес из формы передаём Lava.top для создания счёта. Мы используем его для учёта подписки и отправки ссылки активации через Resend.",
               "2. Платёжные данные: мы не храним и не обрабатываем данные банковских карт. Все платежи защищены и обрабатываются на стороне платёжного провайдера Lava.top (Lavalane LTD).",
-              "3. Удаление данных: вы можете в любой момент очистить историю диалога командой /clear внутри бота или запросить полное удаление данных, написав на aiagent2046@gmail.com."
+              "3. Удаление данных: вы можете в любой момент очистить историю диалога командой /clear внутри бота или запросить полное удаление данных, написав на support@kristinaffection.love."
             ]
           },
           refunds: {
             title: "Refund & Cancellation Policy (Возврат и отмена подписки)",
             paragraphs: [
-              "1. Отмена подписки: отменить ежемесячное автопродление можно в любой момент через личный кабинет Lava.top или по запросу на aiagent2046@gmail.com. Доступ к Pro сохраняется до конца оплаченного периода.",
+              "1. Отмена подписки: отменить ежемесячное автопродление можно в любой момент через личный кабинет Lava.top или по запросу на support@kristinaffection.love. Доступ к Pro сохраняется до конца оплаченного периода.",
               "2. Возврат средств: если после оплаты Pro-доступ не активировался по технической причине на нашей стороне и проблема не была решена поддержкой в течение 48 часов, мы оформляем полный возврат средств в течение 7 календарных дней с даты платежа.",
-              "3. Порядок обращения: для возврата направьте письмо на aiagent2046@gmail.com с указанием email оплаты и даты транзакции."
+              "3. Порядок обращения: для возврата направьте письмо на support@kristinaffection.love с указанием email оплаты и даты транзакции."
             ]
           },
           support: {
             title: "Support & Contact (Поддержка)",
             paragraphs: [
               "Если у вас возник вопрос по активации подписки Kristina Pro, работе бота @kristinaffection_bot или отмене автопродления, напишите нам:",
-              "Email поддержки: aiagent2046@gmail.com (отвечаем в течение 24 часов).",
+              "Email поддержки: support@kristinaffection.love (отвечаем в течение 24 часов).",
               "Telegram-бот: https://t.me/kristinaffection_bot"
             ]
           }
@@ -598,7 +650,7 @@
       const p = PRICES[currentCurrency] || PRICES.USD;
       document.getElementById("free-price").textContent = p.free;
       document.getElementById("pro-price").textContent = p.pro;
-      document.getElementById("modal-price-label").textContent = currentLang === "ru" ? p.label_ru : p.label_en;
+      document.getElementById("modal-price-label").textContent = p.pro + " (" + currentCurrency + ")";
 
       document.querySelectorAll(".currency-btn").forEach((b) => {
         const active = b.getAttribute("data-currency") === currentCurrency;
@@ -673,29 +725,117 @@
 
     // Checkout Modal
     const checkoutModal = document.getElementById("checkout-modal");
+    const checkoutForm = document.getElementById("checkout-form");
     const checkoutFeedback = document.getElementById("checkout-feedback");
+    const checkoutEmail = document.getElementById("checkout-email");
+    const checkoutMethod = document.getElementById("checkout-method");
+    const checkoutPromo = document.getElementById("checkout-promo");
     const ageCheck = document.getElementById("age-check");
+    const checkoutOpen = document.getElementById("open-checkout-btn");
+    const checkoutClose = document.getElementById("close-checkout-btn");
+    const checkoutSubmit = document.getElementById("proceed-lava-btn");
 
-    document.getElementById("open-checkout-btn").addEventListener("click", () => {
+    function setCheckoutBusy(busy) {
+      for (const control of [checkoutSubmit, checkoutEmail, checkoutPromo, ageCheck, checkoutClose]) {
+        control.disabled = busy;
+      }
+      checkoutMethod.disabled = busy || checkoutMethod.hidden;
+      checkoutForm.setAttribute("aria-busy", String(busy));
+      checkoutSubmit.textContent = I18N[currentLang][busy ? "checkout_loading" : "modal_pay_btn"];
+    }
+
+    function checkoutError(messageKey, field) {
+      checkoutFeedback.textContent = I18N[currentLang][messageKey];
+      checkoutFeedback.classList.remove("hidden");
+      if (field) field.focus();
+    }
+
+    checkoutOpen.addEventListener("click", () => {
       checkoutFeedback.classList.add("hidden");
+      checkoutMethod.hidden = currentCurrency === "RUB";
+      checkoutMethod.disabled = checkoutMethod.hidden;
+      if (checkoutMethod.hidden) checkoutForm.elements.method.value = "card";
       renderPrices();
       checkoutModal.classList.remove("hidden");
       checkoutModal.classList.add("flex");
+      checkoutEmail.focus();
     });
 
-    document.getElementById("close-checkout-btn").addEventListener("click", () => {
+    checkoutClose.addEventListener("click", () => {
       checkoutModal.classList.add("hidden");
       checkoutModal.classList.remove("flex");
+      checkoutOpen.focus();
     });
 
-    document.getElementById("proceed-lava-btn").addEventListener("click", () => {
-      if (!ageCheck.checked) {
-        checkoutFeedback.textContent = (I18N[currentLang] || I18N.en).age_error;
-        checkoutFeedback.classList.remove("hidden");
-        return;
+    // A return from the payment page can restore a frozen, pending checkout.
+    window.addEventListener("pageshow", (event) => {
+      if (event.persisted) {
+        setCheckoutBusy(false);
+        checkoutForm.reset();
+        checkoutFeedback.classList.add("hidden");
+        checkoutModal.classList.add("hidden");
+        checkoutModal.classList.remove("flex");
       }
-      const targetUrl = LAVA_OFFER_URLS[currentCurrency] || LAVA_OFFER_URLS.USD;
-      window.open(targetUrl, "_blank", "noopener,noreferrer");
+    });
+
+    checkoutForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (checkoutSubmit.disabled) return;
+      const email = checkoutEmail.value.trim();
+      if (!checkoutEmail.validity.valid || !/@[^@]+\.[^@]+$/.test(email)) {
+        return checkoutError("checkout_email_error", checkoutEmail);
+      }
+      const promo = checkoutPromo.value.trim();
+      if (promo.length > 64 || /[\x00-\x1f\x7f-\x9f]/.test(checkoutPromo.value)) {
+        return checkoutError("checkout_invalid", checkoutPromo);
+      }
+      if (!ageCheck.checked) return checkoutError("age_error", ageCheck);
+
+      const order = {
+        email,
+        currency: currentCurrency,
+        language: currentLang,
+        method: currentCurrency === "RUB" ? "card" : checkoutForm.elements.method.value
+      };
+      if (promo) order.promo_code = promo;
+
+      checkoutFeedback.classList.add("hidden");
+      setCheckoutBusy(true);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 20000);
+      let redirecting = false;
+      try {
+        const response = await fetch(CHECKOUT_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(order),
+          credentials: "omit",
+          redirect: "error",
+          referrerPolicy: "no-referrer",
+          signal: controller.signal
+        });
+        if (!response.ok) {
+          if (response.status === 400 || response.status === 422) return checkoutError("checkout_invalid");
+          if (response.status === 409) return checkoutError("checkout_conflict");
+          if (response.status === 429) return checkoutError("checkout_rate_error");
+          if (response.status === 503) return checkoutError("checkout_unavailable");
+          if (response.status === 502) return checkoutError("checkout_provider_error");
+          return checkoutError("checkout_error");
+        }
+        const { payment_url } = await response.json();
+        if (typeof payment_url !== "string") return checkoutError("checkout_provider_error");
+        const next = new URL(payment_url);
+        if (next.protocol !== "https:" || next.username || next.password) {
+          return checkoutError("checkout_provider_error");
+        }
+        window.location.assign(next.href);
+        redirecting = true;
+      } catch {
+        checkoutError(controller.signal.aborted ? "checkout_timeout" : "checkout_error");
+      } finally {
+        clearTimeout(timer);
+        if (!redirecting) setCheckoutBusy(false);
+      }
     });
 
     // Legal Modal
