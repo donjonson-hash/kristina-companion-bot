@@ -81,7 +81,8 @@ def check_catalog(key):
     params = dict(productTypes="SUBSCRIPTION", feedVisibility="ALL", showAllSubscriptionPeriods="true")
     headers = {"X-Api-Key": key, "Accept": "application/json"}
     seen = set()
-    for _ in range(10):
+    total = 0
+    for number in range(1, 11):
         conn = HTTPSConnection(host, timeout=12)
         try:
             conn.request("GET", path + "?" + urlencode(params), headers=headers)
@@ -97,17 +98,28 @@ def check_catalog(key):
             conn.close()
         if not isinstance(page, dict) or not isinstance(page.get("items"), list):
             raise ValueError
+        total += len(page["items"])
         for item in page["items"]:
-            if not isinstance(item, dict) or item.get("type") != "PRODUCT":
+            if not isinstance(item, dict):
                 continue
-            product = item.get("data")
+            # Live v2 catalogs can return the subscription directly. The Swagger
+            # example instead wraps a product in {"type": "PRODUCT", "data": ...}.
+            if "data" in item:
+                if item.get("type") != "PRODUCT":
+                    continue
+                product = item["data"]
+            else:
+                product = item
             if (not isinstance(product, dict) or product.get("id") != ids["PRODUCT_ID"]
                     or product.get("type") != "SUBSCRIPTION"):
                 continue
             for offer in product.get("offers") or []:
                 if not isinstance(offer, dict) or offer.get("id") != ids["OFFER_ID"]:
                     continue
-                if any(monthly_price(p) for p in offer.get("prices") or []):
+                currencies = sorted({p["currency"] for p in offer.get("prices") or [] if monthly_price(p)})
+                if currencies:
+                    form = "flat" if product is item else "data"
+                    print(f"CATALOG OK | page={number} | format={form} | product+offer OK | MONTHLY {','.join(currencies)}")
                     return
                 sys.exit("У тарифа Kristina нет месячной цены в RUB, EUR или USD. Файлы не изменены.")
         # Never request nextPage directly or forward the key to a redirect.
@@ -124,7 +136,7 @@ def check_catalog(key):
             raise ValueError
         params["beforeCreatedAt"] = cursors[0]
         seen.add(cursors[0])
-    sys.exit("В первых 10 страницах каталога не найден тариф Kristina. Проверьте ключ и ID. Файлы не изменены.")
+    sys.exit(f"Тариф Kristina не найден. Проверено страниц {number}, записей {total}. Проверьте ключ и ID. Файлы не изменены.")
 
 
 def interrupted(*_):
@@ -150,14 +162,13 @@ def main():
             or any(c in key for c in " '*") or key.encode() == current[b"LAVA_WEBHOOK_SECRET"]):
         sys.exit("Нужен полный API-ключ Lava.top, отличный от секрета вебхука.")
     print("Сначала скрипт проверит ежемесячный тариф через GET каталога Lava.top без создания счёта.")
-    if input("Для установки ключа и перезапуска kristina-lava-webhook введите CHECKOUT: ") != "CHECKOUT":
-        sys.exit("Файлы не изменены.")
-
     try:
         check_catalog(key)
     except (OSError, HTTPException, ValueError, TypeError, RecursionError):
         sys.exit("Не удалось проверить каталог Lava.top. Файлы не изменены.")
-    print("Каталог Lava.top подтвердил доступ к месячному тарифу Kristina.")
+    if input("Для установки ключа и перезапуска kristina-lava-webhook введите CHECKOUT: ") != "CHECKOUT":
+        sys.exit("Файлы не изменены.")
+
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, interrupted)
     created = []

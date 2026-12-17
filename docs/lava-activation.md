@@ -14,7 +14,7 @@
 
 1. Обновите код в `/opt/kristina-companion-bot` вместе с `lava_checkout.py` и `lava_webhook_server.py`. Убедитесь, что сайт может обращаться к `/checkout/lava` на том же сервере, что и `/webhook/lava`. Прокси должен пропускать POST и OPTIONS без перенаправления и устанавливать достоверный IP клиента.
 2. На ноутбуке выполните `bash deploy/setup-lava-checkout.sh` из обновлённой копии проекта. Потребуется SSH-профиль `kristina-prod`. Введите полный ключ из [интеграций Lava.top](https://app.lava.top/integrations/public-api), к которому подключён основной вебхук Kristina. Исходящим запросам нужен отдельный `LAVA_API_KEY`. Оставьте `LAVA_WEBHOOK_SECRET` и настройки Resend без изменений.
-3. После ввода `CHECKOUT` скрипт проверит месячный тариф в каталоге через `GET /api/v2/products`. Если тариф найден, скрипт сохранит ключ в `/etc/kristina-lava-checkout.env` (root, 0600), подключит его через `95-lava-checkout.conf` только к `kristina-lava-webhook` и перезапустит сервис. При сбое проверки запуска скрипт откатит свои настройки.
+3. Скрипт проверит месячный тариф через `GET /api/v2/products`, сверит ID продукта и предложения и покажет доступные валюты. После `CATALOG OK` введите `CHECKOUT`. Скрипт сохранит ключ в `/etc/kristina-lava-checkout.env` (root, 0600), подключит его через `95-lava-checkout.conf` только к `kristina-lava-webhook` и перезапустит сервис. При сбое проверки запуска скрипт откатит свои настройки.
 4. Проверьте внешний маршрут без создания счёта. Ожидаются `checkout_ready=true`, HTTP 200 для OPTIONS и заголовок `Access-Control-Allow-Origin: https://kristinaffection.love`. Готовность в health означает, что загружена локальная конфигурация. Доступ к каталогу не гарантирует успешный платёж.
 
 ```bash
