@@ -51,6 +51,9 @@ cp .env.example .env  # заполнить COMPANION_TELEGRAM_TOKEN, LLM_API_KEY
 python3 bot.py
 ```
 
+Для первой активации Pro настройте [доставку ссылки на email покупателя](docs/lava-activation.md).
+Без параметров SMTP письма остаются в очереди до настройки и перезапуска приёмника.
+
 Отдельно запустить приёмник вебхуков Lava.top:
 
 ```bash

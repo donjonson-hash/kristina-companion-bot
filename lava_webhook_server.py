@@ -3,7 +3,7 @@
 Routes:
   GET  /health               - Service health check
   POST /webhook/lava         - Unified Lava.top webhook (routes BrainEngine offers to BrainEngineLavaBridge,
-                               all other offers untouched to B2C EntitlementStore)
+                               known Affection products to B2C EntitlementStore)
   POST /webhook/brainengine  - Dedicated BrainEngine B2B Lava.top webhook endpoint
   GET  /brainengine/claim    - Self-serve one-time API key claim & rotation portal
   POST /brainengine/claim    - JSON API to claim or rotate `be_live_...` key via (email + contractId)
@@ -17,6 +17,7 @@ import logging
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from activation_mail import start_mailer, valid_address
 from brainengine_lava_bridge import CLAIM_PORTAL_HTML, BrainEngineLavaBridge
 from kristina_sfw_billing import EntitlementStore, verify_lava_webhook_secret
 
@@ -24,6 +25,13 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("lava_webhook")
 
 WEBHOOK_SECRET = os.getenv("LAVA_WEBHOOK_SECRET", "")
+# Product and offer in site/index.html. Never grant Pro for an unrelated sale.
+AFFECTION_IDS = {
+    item.strip().lower() for item in os.getenv(
+        "LAVA_AFFECTION_IDS",
+        "10bf0e6d-bf78-47ec-9867-700aab517aee,40ecb8fb-43d4-4588-b303-a3099b25be34",
+    ).split(",") if item.strip()
+}
 STORE = EntitlementStore()
 BRAIN_BRIDGE = BrainEngineLavaBridge()
 
@@ -118,6 +126,13 @@ class LavaWebhookHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid_json"})
             return
 
+        if not isinstance(payload, dict) or any(
+            payload.get(key) is not None and not isinstance(payload[key], dict)
+            for key in ("buyer", "product")
+        ):
+            self._send_json(400, {"error": "invalid_payload"})
+            return
+
         event_type = str(payload.get("eventType") or "")
         buyer = payload.get("buyer") or {}
         product = payload.get("product") or {}
@@ -176,15 +191,32 @@ class LavaWebhookHandler(BaseHTTPRequestHandler):
             self._send_json(200, b2b_res)
             return
 
-        # Default: untouched B2C @kristinaffection_bot entitlement flow
+        if event_type not in {
+            "payment.success", "subscription.recurring.payment.success",
+            "subscription.cancelled", "subscription.recurring.payment.failed",
+        }:
+            self._send_json(200, {"status": "ignored"})
+            return
+        if not any(cid.lower() in AFFECTION_IDS for cid in cand_ids):
+            logger.warning("Lava event for unrecognised product, no Affection grant")
+            self._send_json(200, {"status": "ignored"})
+            return
+        if not contract_id.strip() or not valid_address(email.strip()):
+            self._send_json(400, {"error": "missing_contract_or_invalid_buyer"})
+            return
+
+        # A first payment remains the same even if a retry has a new timestamp.
+        if event_type == "payment.success":
+            event_id = f"payment.success:{contract_id}:"
+
         result = STORE.record_lava_webhook(
             event_id=event_id,
             event_type=event_type,
             email=email,
             offer_id=offer_id,
         )
-        logger.info("Processed B2C Lava webhook event=%s type=%s result=%s", event_id, event_type, result.get("status"))
-        self._send_json(200, result)
+        logger.info("Processed B2C Lava webhook type=%s result=%s", event_type, result["status"])
+        self._send_json(200, {"status": result["status"]})
 
     def log_message(self, format: str, *args) -> None:  # noqa: A002
         logger.debug(format, *args)
@@ -197,6 +229,7 @@ def main() -> None:
     port = int(os.getenv("LAVA_WEBHOOK_PORT", "8091"))
     server = ThreadingHTTPServer((host, port), LavaWebhookHandler)
     logger.info("Lava.top webhook server (B2C + BrainEngine B2B) listening on http://%s:%d", host, port)
+    start_mailer(STORE.db_path)
     server.serve_forever()
 
 
