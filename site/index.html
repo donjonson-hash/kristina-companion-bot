@@ -232,7 +232,7 @@
                 <li class="flex items-start gap-2.5"><span class="text-amber-300">✓</span><span data-i18n="pro_b1">До 200 сообщений в день (практически безлимит)</span></li>
                 <li class="flex items-start gap-2.5"><span class="text-amber-300">✓</span><span data-i18n="pro_b2">Полный «Дневник снов» с утренними видеосценами</span></li>
                 <li class="flex items-start gap-2.5"><span class="text-amber-300">✓</span><span data-i18n="pro_b3">Проактивные сообщения (Кристина сама пишет первой)</span></li>
-                <li class="flex items-start gap-2.5"><span class="text-amber-300">✓</span><span data-i18n="pro_b4">Мгновенная активация в Telegram по ссылке после оплаты</span></li>
+                <li class="flex items-start gap-2.5"><span class="text-amber-300">✓</span><span data-i18n="pro_b4">Ссылка для активации в Telegram придёт на email</span></li>
               </ul>
             </div>
             <div class="mt-8">
@@ -255,7 +255,7 @@
         <div class="py-5">
           <h3 data-i18n="faq_q1" class="text-base font-semibold text-white">Как активируется Pro-доступ после оплаты на Lava.top?</h3>
           <p data-i18n="faq_a1" class="mt-2 text-sm leading-relaxed text-zinc-300">
-            Сразу после подтверждения платежа вы получаете персональную ссылку вида t.me/kristinaffection_bot?start=sub_... Один клик — и Pro-статус мгновенно привязывается к вашему аккаунту Telegram.
+            После первой оплаты мы отправим одноразовую ссылку на email, указанный на Lava.top. Откройте её в своём аккаунте Telegram и нажмите «Запустить». Если письма нет, проверьте папку «Спам» или напишите на aiagent2046@gmail.com. Повторно оплачивать подписку не нужно.
           </p>
         </div>
         <div class="py-5">
@@ -391,12 +391,12 @@
         pro_b1: "Up to 200 detailed messages per day",
         pro_b2: "Full Morning Dream Diary with atmospheric video clips",
         pro_b3: "Proactive messages (Kristina reaches out first)",
-        pro_b4: "Instant 1-click Telegram activation link after checkout",
+        pro_b4: "Telegram activation link sent by email",
         pro_btn: "Subscribe to Pro via Lava.top",
         pro_note: "Secure card checkout (Visa, Mastercard) processed by Lava.top (Lavalane LTD). Cancel anytime.",
         faq_title: "Frequently Asked Questions",
         faq_q1: "How is Pro activated on Telegram after paying on Lava.top?",
-        faq_a1: "Right after payment confirmation you receive a one-time deep link (t.me/kristinaffection_bot?start=sub_...). One tap binds Pro status directly to your Telegram account.",
+        faq_a1: "After your first payment is confirmed, we send a one-time link to the email you used at checkout. Open it in your Telegram account and tap Start. If the email is missing, check spam or contact aiagent2046@gmail.com. You do not need to pay again.",
         faq_q2: "Does the bot generate explicit 18+ / NSFW content?",
         faq_a2: "No. Kristina Affection is strictly SFW (Safe For Work) — focused on emotional warmth, witty banter, and tasteful romantic intrigue without pornography or explicit descriptions. The 18+ gate ensures adult-only access.",
         faq_q3: "Which languages does Kristina speak and how do I cancel?",
@@ -444,7 +444,7 @@
           privacy: {
             title: "Privacy Policy",
             paragraphs: [
-              "1. Data Processed: To provide persistent memory and subscription access, the service stores an irreversible SHA-256 hash of your Telegram ID, conversation context, and subscription status from Lava.top.",
+              "1. We store your Telegram account identifier, conversation context and subscription status. We use the email provided by Lava.top to manage your subscription and send the activation link through our email provider.",
               "2. Payment Security: We never see or store your card details. All transactions are processed by Lava.top (Lavalane LTD).",
               "3. Data Deletion: Clear session history anytime via /clear inside the bot or request full erasure at aiagent2046@gmail.com."
             ]
@@ -512,12 +512,12 @@
         pro_b1: "До 200 сообщений в день (практически безлимит)",
         pro_b2: "Полный «Дневник снов» с утренними видеосценами",
         pro_b3: "Проактивные сообщения (Кристина сама пишет первой)",
-        pro_b4: "Мгновенная активация в Telegram по ссылке после оплаты",
+        pro_b4: "Ссылка для активации в Telegram придёт на email",
         pro_btn: "Оформить Pro через Lava.top",
         pro_note: "Оплата картой (Visa, Mastercard, МИР) через Lava.top (Lavalane LTD). Отмена подписки в любой момент.",
         faq_title: "Частые вопросы",
         faq_q1: "Как активируется Pro-доступ после оплаты на Lava.top?",
-        faq_a1: "Сразу после подтверждения платежа вы получаете персональную ссылку вида t.me/kristinaffection_bot?start=sub_... Один клик — и Pro-статус мгновенно привязывается к вашему аккаунту Telegram.",
+        faq_a1: "После первой оплаты мы отправим одноразовую ссылку на email, указанный на Lava.top. Откройте её в своём аккаунте Telegram и нажмите «Запустить». Если письма нет, проверьте папку «Спам» или напишите на aiagent2046@gmail.com. Повторно оплачивать подписку не нужно.",
         faq_q2: "Есть ли в боте откровенный 18+ / NSFW контент?",
         faq_a2: "Нет. Сервис работает строго в формате SFW (Safe For Work) — это тёплое общение, эмоциональная поддержка и мягкий романтический флирт без порнографии и откровенных описаний. Возрастное ограничение 18+ действует для соблюдения правил безопасного общения.",
         faq_q3: "На каких языках общается Кристина и как отменить подписку?",
@@ -565,7 +565,7 @@
           privacy: {
             title: "Privacy Policy (Политика конфиденциальности)",
             paragraphs: [
-              "1. Какие данные обрабатываются: для работы памяти и учёта подписки сервис хранит обезличенный SHA-256 идентификатор Telegram-аккаунта, историю переписки для контекста диалога и статус подписки, полученный от Lava.top.",
+              "1. Мы храним идентификатор аккаунта Telegram, историю переписки и статус подписки. Email, полученный от Lava.top, используем для учёта подписки и отправки ссылки активации через почтовый сервис.",
               "2. Платёжные данные: мы не храним и не обрабатываем данные банковских карт. Все платежи защищены и обрабатываются на стороне платёжного провайдера Lava.top (Lavalane LTD).",
               "3. Удаление данных: вы можете в любой момент очистить историю диалога командой /clear внутри бота или запросить полное удаление данных, написав на aiagent2046@gmail.com."
             ]

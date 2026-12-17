@@ -21,7 +21,7 @@ from contextlib import AbstractContextManager
 from sqlite_util import managed_connection
 
 DEFAULT_DB_PATH = os.getenv("KRISTINA_ENTITLEMENTS_DB", str(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "companion_entitlements.db")))
-BOT_USERNAME = os.getenv("COMPANION_BOT_USERNAME", "your_companion_bot").lstrip("@")
+BOT_USERNAME = os.getenv("COMPANION_BOT_USERNAME", "kristinaffection_bot").lstrip("@")
 LANDING_URL = os.getenv("KRISTINA_LANDING_URL", "https://[your-landing-domain]")
 
 # Daily limits (UTC day)
@@ -273,6 +273,16 @@ class EntitlementStore:
                     PRIMARY KEY (tg_user_id, day_utc)
                 );
 
+                CREATE TABLE IF NOT EXISTS activation_outbox (
+                    subscription_id INTEGER PRIMARY KEY REFERENCES subscriptions(id),
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    due_at INTEGER NOT NULL DEFAULT 0,
+                    sent_at INTEGER,
+                    last_error TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_activation_due
+                    ON activation_outbox(due_at) WHERE sent_at IS NULL;
+
                 CREATE TABLE IF NOT EXISTS webhook_events (
                     event_id TEXT PRIMARY KEY,
                     event_type TEXT NOT NULL,
@@ -435,9 +445,16 @@ class EntitlementStore:
         now = _utc_now()
         email_norm = (email or "").strip().lower()
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             dup = conn.execute(
                 "SELECT 1 FROM webhook_events WHERE event_id = ?", (event_id,)
             ).fetchone()
+            if not dup and event_type == "payment.success" and event_id.endswith(":"):
+                # Older receivers included the delivery timestamp in first-payment IDs.
+                dup = conn.execute(
+                    "SELECT 1 FROM webhook_events WHERE substr(event_id, 1, ?) = ? LIMIT 1",
+                    (len(event_id), event_id),
+                ).fetchone()
             if dup:
                 return {"status": "duplicate", "event_id": event_id}
 
@@ -469,13 +486,17 @@ class EntitlementStore:
                     }
 
                 token = secrets.token_urlsafe(18)
-                conn.execute(
+                subscription = conn.execute(
                     """
                     INSERT INTO subscriptions
                         (tg_user_id, email, offer_id, status, expires_at, activation_token, token_redeemed, updated_at)
                     VALUES (NULL, ?, ?, 'active', ?, ?, 0, ?)
                     """,
                     (email_norm, offer_id, expires_at, token, now.isoformat()),
+                )
+                conn.execute(
+                    "INSERT INTO activation_outbox (subscription_id) VALUES (?)",
+                    (subscription.lastrowid,),
                 )
                 return {
                     "status": "created",
@@ -500,6 +521,7 @@ class EntitlementStore:
             return False, ("Некорректная ссылка активации." if lang == "ru" else "Invalid activation link.")
         now = _utc_now().isoformat()
         with self._lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             self._ensure_user(conn, tg_user_id)
             row = conn.execute(
                 """
