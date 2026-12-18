@@ -40,6 +40,16 @@ _DOUBT = re.compile(
     re.IGNORECASE,
 )
 _DREAM = re.compile(r"^(?:мне (?:при)?сни(?:лся|лась|лось|лись)|во сне)\b", re.IGNORECASE)
+# An explicit request about *my* first reply, never a suggested answer or another person's words.
+_OPENING_QUESTION = re.compile(
+    r"(?:помнишь,?\s+)?(?:"
+    r"(?:какое (?:было )?|каким было )тво[её] (?:самое )?первое слово|"
+    r"какое (?:самое )?первое слово ты (?:мне )?(?:сказала|написала)(?: мне)?|"
+    r"что ты (?:мне )?(?:сказала|написала)(?: мне)? (?:первым делом|в самом начале|при знакомстве)|"
+    r"с (?:какого слова|какой фразы) ты начала (?:наш разговор|нашу переписку|наше знакомство)"
+    r")(?:,? когда мы познакомились| (?:при знакомстве|в нашей переписке|в нашем чате))?\?",
+    re.IGNORECASE,
+)
 
 
 def _key(scope: str, value: str) -> str:
@@ -101,8 +111,9 @@ def _people(scope: str, scene: SceneContinuity) -> list[dict[str, str]]:
 class MemoryBridge:
     """Ссылки на фрагменты журнала. Нет второго архива текстов и произвольных SQL из Core."""
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, *, opening_recall: bool = False) -> None:
         self.path = path
+        self.opening_recall = opening_recall
         with managed_connection(path) as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS memory_refs (
@@ -114,10 +125,60 @@ class MemoryBridge:
             """)
             if "due_zone" not in {r[1] for r in db.execute("PRAGMA table_info(memory_refs)")}:
                 db.execute("ALTER TABLE memory_refs ADD COLUMN due_zone TEXT")
+            if opening_recall:
+                # Independent of memory_refs: one reply may also carry a plan.
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS first_reply_refs (
+                        user_id INTEGER PRIMARY KEY, message_id INTEGER NOT NULL,
+                        incoming_id INTEGER NOT NULL, update_id INTEGER NOT NULL,
+                        synthetic INTEGER NOT NULL, digest BLOB NOT NULL
+                    )
+                """)
 
     @staticmethod
     def clear(db: sqlite3.Connection, uid: int) -> None:
         db.execute("DELETE FROM memory_refs WHERE user_id=?", (uid,))
+        # A user can clear after a restart with the experiment disabled.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='first_reply_refs'").fetchone():
+            db.execute("DELETE FROM first_reply_refs WHERE user_id=?", (uid,))
+
+    def note_opening(self, db: sqlite3.Connection, uid: int, mid: int, incoming_id: int,
+                     update_id: int, synthetic: bool) -> None:
+        """Bind a delivery in its own journal transaction. Never promote a later reply on upgrade."""
+        if not self.opening_recall:
+            return
+        row = db.execute("""
+            SELECT m.content FROM messages m JOIN messages original ON original.tg_user_id=m.tg_user_id
+            WHERE m.tg_user_id=? AND m.id=? AND m.role='assistant'
+              AND original.id=? AND original.id<m.id AND original.role='user'
+              AND NOT EXISTS (SELECT 1 FROM messages prev
+                              WHERE prev.tg_user_id=m.tg_user_id AND prev.role='assistant' AND prev.id<m.id)
+        """, (uid, mid, incoming_id)).fetchone()
+        if row:
+            db.execute("""
+                INSERT INTO first_reply_refs(user_id, message_id, incoming_id, update_id, synthetic, digest)
+                VALUES (?,?,?,?,?,?) ON CONFLICT(user_id) DO NOTHING
+            """, (uid, mid, incoming_id, update_id, int(synthetic), hashlib.sha256(row[0].encode()).digest()))
+
+    def opening(self, uid: int, question: str, before: int, window: int) -> dict[str, str]:
+        """Quote only the start of the delivered message. Prose is not proof of a scene fact."""
+        if not self.opening_recall or window < 0 or not _OPENING_QUESTION.fullmatch(question.strip()):
+            return {}
+        with managed_connection(self.path) as db:
+            row = db.execute("""
+                SELECT m.content, r.digest, q.content FROM first_reply_refs r
+                JOIN messages m ON m.id=r.message_id AND m.tg_user_id=r.user_id AND m.role='assistant'
+                JOIN messages i ON i.id=r.incoming_id AND i.tg_user_id=r.user_id AND i.role='user'
+                JOIN messages q ON q.id=? AND q.tg_user_id=r.user_id AND q.role='user'
+                WHERE r.user_id=? AND i.id<m.id AND m.id<q.id
+                  AND m.id NOT IN (SELECT id FROM messages WHERE tg_user_id=r.user_id
+                                   AND id<q.id ORDER BY id DESC LIMIT ?)
+            """, (before, uid, window)).fetchone()
+        if not row or row[2].strip() != question.strip() or not row[0].strip():
+            return {}
+        if hashlib.sha256(row[0].encode()).digest() != row[1]:
+            return {}
+        return {"Начало моего первого ответа в этой переписке (цитата из сообщения)": row[0][:240]}
 
     def _link(self, uid: int, message_id: int, event: str, kind: str, quote: str,
               *, due: str | None = None, due_zone: str | None = None) -> bool:

@@ -349,3 +349,94 @@ def test_cloud_uses_the_same_clock_in_appraisal_and_chat_while_user_calendar_sta
             assert (await brain.snapshot(scope))["fast_state"]["timezone"] == "Europe/Stockholm"
 
     asyncio.run(run())
+
+
+def test_first_reply_replay_beyond_the_history_window(session):
+    """Replay the same synthetic opening with and without the opt-in index."""
+    bot, first_uid, _, _, start = session
+    question = "Помнишь, какое первое слово ты мне сказала, когда мы познакомились?"
+    opener = bot.SCENE_OPENERS["jazz_bar"]["ru"]
+    original = "— Добралась-таки! Я успела."
+
+    async def run():
+        for uid, enabled in ((first_uid, False), (first_uid + 10, True)):
+            bot.OPENING_RECALL = enabled
+            await start()
+            try:
+                bot._call_llm.return_value = original
+                reply, _, _, receipt = await bot.generate_reply(uid, 1, opener, synthetic=True)
+                await bot._delivered(uid, receipt, reply)
+                bot._call_llm.return_value = "Так и шли."
+                for update in range(2, 16):
+                    reply, _, _, receipt = await bot.generate_reply(uid, update, "Идём дальше.")
+                    await bot._delivered(uid, receipt, reply)
+                scope = f"companion:{bot.hash_telegram_user(uid)}"
+                await bot.BRAIN.run_sleep_consolidation(scope_id=scope)
+            finally:
+                await bot.BRAIN.shutdown()
+            await start()
+            try:
+                assert original in str(bot.HISTORY.since(uid, 0))
+                assert len(bot.HISTORY.recent(uid)) == 20 and original not in str(bot.HISTORY.recent(uid))
+                await bot.generate_reply(uid, 16, question)
+                prompt = bot._call_llm.await_args.args[0]
+                assert prompt[-1] == {"role": "user", "content": question}
+                assert opener not in str(prompt) and original not in prompt[0]["content"]
+                assert str(prompt).count(original) == int(enabled)
+                if enabled:
+                    assert prompt[1]["role"] == "user" and original in prompt[1]["content"]
+                    assert len(prompt) == 23  # system + one memory packet + 20 recent + question
+                    await bot.generate_reply(uid, 17, "Какое первое слово я тебе сказал?")
+                    assert original not in str(bot._call_llm.await_args.args[0])
+                    await bot.generate_reply(uid + 1, 18, question)
+                    assert original not in str(bot._call_llm.await_args.args[0])
+            finally:
+                await bot.BRAIN.shutdown()
+
+    asyncio.run(run())
+
+
+def test_opening_excludes_dreams_missing_delivery_and_cleared_sources(session):
+    bot, uid, _, _, start = session
+    question = "Что ты сказала мне при знакомстве?"
+    reply = "— Первый снег."
+
+    async def run():
+        bot.OPENING_RECALL = True
+        await start()
+        try:
+            history = bot.HISTORY
+            bridge = history.neurons
+            incoming = history.append(uid, "user", "Добрый вечер.")
+            receipt = bot.Receipt(incoming, None, 51)
+            q = history.append(uid, "user", question)
+            assert not bridge.opening(uid, question, q, 0)
+            history.delivered(uid, reply, receipt)
+            history.delivered(uid, "Изменённый повтор.", receipt)
+            q = history.append(uid, "user", question)
+            assert not bridge.opening(uid, question, q, 2)  # still visible
+            assert list(bridge.opening(uid, question, q, 1).values()) == [reply]
+            assert not bridge.opening(uid, question, incoming, 0)
+            assert not bridge.opening(uid, "Каким было твоё первое слово?", q, 0)
+            assert not bridge.opening(uid + 1, question, q, 0)
+
+            # The archived reply cannot turn into different evidence under the same id.
+            with history._connect() as db:
+                db.execute("UPDATE messages SET content='Иное' WHERE tg_user_id=? AND content=?", (uid, reply))
+            assert not bridge.opening(uid, question, q, 0)
+            bot.OPENING_RECALL = False
+            bot.PersistentChatHistory(bot.CHAT_HISTORY_DB).clear(uid)
+            assert history.delivered(uid, "Слишком поздно.", receipt) is None
+            with history._connect() as db:
+                assert not db.execute("SELECT 1 FROM first_reply_refs WHERE user_id=?", (uid,)).fetchone()
+
+            mid = history.append(uid, "assistant", "Мне снился мост.")
+            await bot._dream_delivered(uid, mid, "Мне снился мост.", False)
+            incoming = history.append(uid, "user", "А ещё?")
+            history.delivered(uid, reply, bot.Receipt(incoming, None, 53))
+            q = history.append(uid, "user", question)
+            assert not bridge.opening(uid, question, q, 0)
+        finally:
+            await bot.BRAIN.shutdown()
+
+    asyncio.run(run())
