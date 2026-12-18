@@ -131,3 +131,26 @@ def test_no_second_grant_for_legacy_delivery(store):
     )
     retry = store.record_lava_webhook("payment.success:old:", "payment.success", EMAIL)
     assert retry["status"] == "duplicate"
+
+
+@pytest.mark.parametrize("state", ["cancelled", "expired"])
+@pytest.mark.parametrize("lang", ["ru", "en"])
+def test_used_link_reports_current_subscription_state(store, state, lang):
+    token = store.record_lava_webhook("sale", "payment.success", EMAIL)["activation_token"]
+    arg = f"sub_{token}"
+    assert store.redeem_activation_token(42, arg, lang=lang)[0]
+    assert store.redeem_activation_token(42, arg, lang=lang)[0]
+    _, used = store.redeem_activation_token(99, arg, lang=lang)
+
+    if state == "cancelled":
+        store.record_lava_webhook("cancel", "subscription.cancelled", EMAIL)
+    else:
+        with managed_connection(store.db_path) as conn:
+            conn.execute("UPDATE subscriptions SET expires_at='2001-01-01'")
+
+    assert not store.is_pro(42)
+    ok, reply = store.redeem_activation_token(42, arg, lang=lang)
+    assert not ok
+    assert ("неактивна" if lang == "ru" else "inactive") in reply
+    assert store.redeem_activation_token(99, arg, lang=lang) == (False, used)
+    assert not store.is_pro(42) and not store.is_pro(99)
