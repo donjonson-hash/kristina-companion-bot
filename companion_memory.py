@@ -10,6 +10,8 @@ from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from kristina_brain import MemorySource
+
 from brain_backend import CloudBrain, LocalBrain
 from intention_capture import capture_intention
 from scene_continuity import SceneContinuity
@@ -180,6 +182,94 @@ class MemoryBridge:
             return {}
         return {"Начало моего первого ответа в этой переписке (цитата из сообщения)": row[0][:240]}
 
+    @staticmethod
+    def reply_cues(brain: Brain, scope: str, text: str) -> dict[str, list[str]]:
+        # An incidental word in a plan must not return the reminder before its due date.
+        if getattr(getattr(brain, "profile", None), "memory_routing", False) and not capture_intention(text):
+            return {"memory_cues": cues(scope, text)}
+        return {}
+
+    @staticmethod
+    def _source_id(scope, mid, role, event, kind, stamp, text):
+        # The row number is only a locator. Verify scope, role and exact bytes on every read.
+        raw = "\0".join((scope, str(mid), role, event, kind, stamp, text))
+        return f"m.{mid}." + hashlib.sha256(raw.encode()).hexdigest()
+
+    async def register(self, brain: Brain, scope: str, uid: int, mid: int, event: str, kind: str, *, own: bool) -> None:
+        if not getattr(getattr(brain, "profile", None), "memory_routing", False):
+            return
+        role = "assistant" if own else "user"
+        try:
+            with managed_connection(self.path) as db:
+                row = db.execute(
+                    "SELECT created_at,content FROM messages WHERE id=? AND tg_user_id=? AND role=?",
+                    (mid, uid, role),
+                ).fetchone()
+            if not row:
+                return
+            stamp, original = row
+            source = MemorySource(
+                source_id=self._source_id(scope, mid, role, event, kind, stamp, original),
+                observer_id="kristina_affection", author_id="kristina_affection" if own else "peer",
+                channel="reply" if own else "observation", event_id=event, kind=kind,
+                occurred_at=datetime.fromisoformat(stamp), delivery_id=f"delivered:{mid}" if own else None,
+            )
+            await brain.record_memory_source(scope, source=source)
+        except Exception as exc:
+            # A transient loss of the index must not retry a send or disable established scene handling.
+            logger.warning("Memory source unavailable (%s)", type(exc).__name__)
+
+    def routed_quote(self, uid: int, scope: str, memory: dict, question: str, before: int, window: int) -> dict:
+        """One exact out-of-window fragment for a direct question. Never part of the system prompt."""
+        if not question.endswith("?") or window < 0 or memory["attention"].get("ambiguous"):
+            return {}
+        first = bool(re.search(r"\b(?:перв\w*|first)\b", question, re.I))
+        with managed_connection(self.path) as db:
+            for trace in memory["working"]:
+                origin = trace.get("origin", {})
+                channel, kind = origin.get("channel"), origin.get("kind")
+                own = channel == "reply"
+                if (trace.get("reason") != "direct" or trace.get("zone") != "association"
+                        or channel not in ("reply", "observation")
+                        or kind not in (("statement", "fiction") if own else ("reported",))
+                        or origin.get("author_id") != ("kristina_affection" if own else "peer")
+                        or origin.get("observer_id") != "kristina_affection"
+                        or trace.get("source_id") != origin.get("source_id")
+                        or trace.get("event_id") != origin.get("event_id")
+                        or trace.get("channel") != channel or trace.get("source") != kind):
+                    continue
+                matches = set(trace.get("matched", []))
+                if first and f"@first.{channel}" not in matches:
+                    if not (own and "@first" in matches and _OPENING_QUESTION.fullmatch(question)):
+                        continue
+                if not first and not (matches & {"@prospective", "@emotional", "@creative"} or
+                                      len(matches.intersection(cues(scope, question))) >= 2):
+                    continue
+                source_id = origin["source_id"]
+                locator = re.fullmatch(r"m\.([1-9][0-9]{0,18})\.[0-9a-f]{64}", source_id)
+                if not locator or (mid := int(locator[1])) >= min(before, 2**63):
+                    continue
+                role = "assistant" if own else "user"
+                row = db.execute("""
+                    SELECT m.created_at,m.content,q.content FROM messages m
+                    JOIN messages q ON q.tg_user_id=m.tg_user_id AND q.id=? AND q.role='user'
+                    WHERE m.tg_user_id=? AND m.id=? AND m.role=?
+                      AND m.id NOT IN (SELECT id FROM messages WHERE tg_user_id=? AND id<?
+                                       ORDER BY id DESC LIMIT ?)
+                """, (before, uid, mid, role, uid, before, window)).fetchone()
+                if not row or row[2].strip() != question:
+                    continue
+                if source_id != self._source_id(scope, mid, role, origin["event_id"], kind, row[0], row[1]):
+                    continue
+                if first and db.execute(
+                    "SELECT 1 FROM messages WHERE tg_user_id=? AND role=? AND id<? LIMIT 1", (uid, role, mid),
+                ).fetchone():
+                    continue
+                label = {"statement": "Мои слова", "reported": "Слова собеседника",
+                         "fiction": "Мой художественный текст"}[kind]
+                return {label + " (цитата из сообщения, не подтверждение события)": row[1][:240]}
+        return {}
+
     def _link(self, uid: int, message_id: int, event: str, kind: str, quote: str,
               *, due: str | None = None, due_zone: str | None = None) -> bool:
         # Если за время запроса произошёл /clear, старого сообщения больше нет.
@@ -196,7 +286,12 @@ class MemoryBridge:
         self, brain: Brain, scope: str, uid: int, mid: int, event: str, text: str, scene: SceneContinuity,
     ) -> bool:
         """Один пакет на применённое событие. Возвращает True, если поменялась текущая сцена."""
-        if scene.place_source_id == mid or any(p.source_id == mid for p in scene.distinct):
+        current = scene.place_source_id == mid or any(p.source_id == mid for p in scene.distinct)
+        fragment = text.strip()
+        past = len(fragment) <= 240 and _PAST.fullmatch(fragment) and not _DOUBT.search(fragment)
+        kind = "confirmed" if current or past else "dream" if _DREAM.match(fragment) else "reported"
+        await self.register(brain, scope, uid, mid, event, kind, own=False)
+        if current:
             previous = (await brain.scene_memory(scope))["facts"]
             facts = []
             clock = {}
@@ -221,10 +316,9 @@ class MemoryBridge:
             await brain.observe_scene(scope, event_id=event, source="confirmed", facts=facts, **clock)
             return True
 
-        fragment = text.strip()
-        if _DREAM.match(fragment):
+        if kind == "dream":
             await self._image(brain, scope, uid, mid, event, fragment, own=False)
-        elif len(fragment) <= 240 and _PAST.fullmatch(fragment) and not _DOUBT.search(fragment):
+        elif past:
             await brain.observe_scene(
                 scope, event_id=event, source="confirmed", episode_id=f"past:{event}",
                 facts=[{"subject": "peer", "relation": "recollection", "value": _key(scope, fragment)}],
@@ -251,8 +345,10 @@ class MemoryBridge:
             return
         recorded = await brain.record_assistant_reply(
             scope_id=scope, reply_id=event, reply_text=text, is_proactive=automatic,
+            **self.reply_cues(brain, scope, text),
         )
         if recorded.get("accepted") is True:
+            await self.register(brain, scope, uid, mid, event, "dream", own=True)
             await self._image(brain, scope, uid, mid, event, text.strip(), own=True)
 
     async def plan(self, brain: Brain, scope: str, uid: int, mid: int, event: str, text: str) -> None:
