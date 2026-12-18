@@ -112,6 +112,7 @@ BRAIN_STATE_DB = os.getenv("COMPANION_BRAIN_DB", str(DATA_DIR / "companion_brain
 # учится на ней (один сон за ночь; дневник снов берёт его отчёт). 1 — включено.
 ADAPTIVE_LEARNING = os.getenv("COMPANION_ADAPTIVE_LEARNING", "0").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_NEURONS = os.getenv("COMPANION_MEMORY_NEURONS", "1").strip().lower() in ("1", "true", "yes", "on")
+MEMORY_ROUTING = os.getenv("COMPANION_MEMORY_ROUTING", "1").strip().lower() in ("1", "true", "yes", "on")
 OPENING_RECALL = MEMORY_NEURONS and os.getenv("COMPANION_OPENING_RECALL", "0").strip() == "1"
 SCENE_CLOCK = os.getenv("COMPANION_SCENE_CLOCK", "1").strip().lower() in ("1", "true", "yes", "on")
 CHAT_HISTORY_DB = os.getenv("COMPANION_HISTORY_DB", str(DATA_DIR / "companion_history.db"))
@@ -334,6 +335,7 @@ def _build_companion_profile() -> PersonaProfile:
             language="ru",  # ядро 1.10+: строки состояния для LLM — по-русски
             adaptive_learning=ADAPTIVE_LEARNING,
             memory_neurons=MEMORY_NEURONS,
+            memory_routing=MEMORY_NEURONS and MEMORY_ROUTING,
             scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
         )
     return PersonaProfile(
@@ -344,6 +346,7 @@ def _build_companion_profile() -> PersonaProfile:
         language="ru",
         adaptive_learning=ADAPTIVE_LEARNING,
         memory_neurons=MEMORY_NEURONS,
+        memory_routing=MEMORY_NEURONS and MEMORY_ROUTING,
         scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
     )
 
@@ -542,7 +545,11 @@ async def _memory_context(
         data = await HISTORY.neurons.context(
             BRAIN, scope, user_id, scene, labels=labels, memory=previous, exclude=exclude, question=question,
         )
-        if HISTORY.neurons.opening_recall and incoming is not None:
+        if incoming and getattr(BRAIN.profile, "memory_routing", False) and previous and not data:
+            data.update(HISTORY.neurons.routed_quote(
+                user_id, scope, previous, question, incoming[0], HISTORY_MAX_TURNS,
+            ))
+        if HISTORY.neurons.opening_recall and incoming is not None and not data:
             try:
                 data.update(HISTORY.neurons.opening(user_id, question, incoming[0], HISTORY_MAX_TURNS))
             except sqlite3.Error as exc:
@@ -574,11 +581,17 @@ async def _delivered(
             reply_id = f"reply:{receipt.update_id}"
             recorded = await BRAIN.record_assistant_reply(
                 scope_id=scope, reply_id=reply_id, reply_text=reply, is_proactive=False,
+                **HISTORY.neurons.reply_cues(BRAIN, scope, reply),
             )
             if recorded.get("accepted") is not True:
                 return
-        if MEMORY_NEURONS and reply_id and not receipt.synthetic and MEMORY.generation(user_id) == generation:
-            await HISTORY.neurons.plan(BRAIN, scope, user_id, mid, reply_id, reply)
+        if MEMORY_NEURONS and reply_id and MEMORY.generation(user_id) == generation:
+            # The history row was committed only after transport success. A scene starter
+            # is generated input, but the delivered reply is real authored fiction.
+            kind = "fiction" if receipt.synthetic else "statement"
+            await HISTORY.neurons.register(BRAIN, scope, user_id, mid, reply_id, kind, own=True)
+            if not receipt.synthetic and MEMORY.generation(user_id) == generation:
+                await HISTORY.neurons.plan(BRAIN, scope, user_id, mid, reply_id, reply)
     except Exception:
         logger.exception("Could not confirm delivered reply in history or brain")
 
@@ -787,6 +800,7 @@ async def _send_proactive_now(
         reply_id=proactive_id,
         reply_text=proactive_text,
         is_proactive=True,
+        **HISTORY.neurons.reply_cues(BRAIN, scope_id, proactive_text),
     )
     if not recorded.get("accepted", True):
         logger.info("Proactive message skipped for user %s: %s", user_id, recorded.get("reason"))

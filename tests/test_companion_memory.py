@@ -359,8 +359,9 @@ def test_first_reply_replay_beyond_the_history_window(session):
     original = "— Добралась-таки! Я успела."
 
     async def run():
-        for uid, enabled in ((first_uid, False), (first_uid + 10, True)):
-            bot.OPENING_RECALL = enabled
+        for offset, enabled, routing in ((0, False, False), (10, True, False), (20, False, True)):
+            uid = first_uid + offset
+            bot.MEMORY_ROUTING, bot.OPENING_RECALL = routing, enabled
             await start()
             try:
                 bot._call_llm.return_value = original
@@ -382,8 +383,8 @@ def test_first_reply_replay_beyond_the_history_window(session):
                 prompt = bot._call_llm.await_args.args[0]
                 assert prompt[-1] == {"role": "user", "content": question}
                 assert opener not in str(prompt) and original not in prompt[0]["content"]
-                assert str(prompt).count(original) == int(enabled)
-                if enabled:
+                assert str(prompt).count(original) == int(enabled or routing)
+                if enabled or routing:
                     assert prompt[1]["role"] == "user" and original in prompt[1]["content"]
                     assert len(prompt) == 23  # system + one memory packet + 20 recent + question
                     await bot.generate_reply(uid, 17, "Какое первое слово я тебе сказал?")
@@ -436,6 +437,41 @@ def test_opening_excludes_dreams_missing_delivery_and_cleared_sources(session):
             history.delivered(uid, reply, bot.Receipt(incoming, None, 53))
             q = history.append(uid, "user", question)
             assert not bridge.opening(uid, question, q, 0)
+        finally:
+            await bot.BRAIN.shutdown()
+
+    asyncio.run(run())
+
+
+def test_routed_source_rechecks_the_live_journal_before_quoting(session):
+    bot, uid, scope, _, start = session
+    opening = "— Наконец-то."
+    question = "Каким было твоё первое слово?"
+
+    async def run():
+        bot.MEMORY_ROUTING, bot.OPENING_RECALL = True, False
+        await start()
+        try:
+            bot._call_llm.return_value = opening
+            answer, _, _, receipt = await bot.generate_reply(uid, 100, "Я уже здесь.")
+            await bot._delivered(uid, receipt, answer)
+            for _ in range(22):
+                bot.HISTORY.append(uid, "user", "Продолжим.")
+            mid = bot.HISTORY.append(uid, "user", question)
+            turn, _ = await bot.BRAIN.ingest_turn(scope, "tg:123", question)
+            memory = turn["memory"]
+            bridge = bot.HISTORY.neurons
+
+            def quote(user=uid, pair=scope):
+                return bridge.routed_quote(user, pair, memory, question, mid, 20)
+
+            assert list(quote().values()) == [opening]
+            assert not quote(uid + 1) and not quote(pair=scope + "-other")
+            with bot.HISTORY._connect() as db:
+                db.execute("UPDATE messages SET content='Changed' WHERE tg_user_id=? AND role='assistant'", (uid,))
+            assert not quote()
+            bot.HISTORY.clear(uid)
+            assert not quote()
         finally:
             await bot.BRAIN.shutdown()
 

@@ -12,7 +12,7 @@ from pathlib import Path
 import httpx
 import pytest
 from brainengine import AsyncBrainEngine, BrainHTTPError
-from kristina_brain import AsyncSQLiteStateStore
+from kristina_brain import AsyncSQLiteStateStore, MemorySource, PersonaProfile
 from test_cloud_brain import PROFILE, cloud_brain
 
 from brain_backend import CloudBrain, create_brain
@@ -24,17 +24,48 @@ TARGET = {"subject": "draft", "relation": "status", "value": "published"}
 
 
 @asynccontextmanager
-async def backend(kind: str, tmp_path: Path):
+async def backend(kind: str, tmp_path: Path, profile: PersonaProfile = ENABLED):
     if kind == "cloud":
-        async with cloud_brain(profile=ENABLED) as brain:
+        async with cloud_brain(profile=profile) as brain:
             yield brain
         return
-    brain = create_brain(profile=ENABLED, appraisal_llm=None, local_db=str(tmp_path / "local.db"), env={})
+    brain = create_brain(profile=profile, appraisal_llm=None, local_db=str(tmp_path / "local.db"), env={})
     await brain.start()
     try:
         yield brain
     finally:
         await brain.shutdown()
+
+
+@pytest.mark.parametrize("kind", ["local", "cloud"])
+def test_routed_reply_needs_a_delivery_and_retains_its_author(kind: str, tmp_path: Path) -> None:
+    async def run() -> None:
+        async with backend(kind, tmp_path, replace(ENABLED, memory_routing=True)) as brain:
+            await brain.ingest_turn(SCOPE, "tg:7", "Мы в Марселе.")
+            accepted = await brain.record_assistant_reply(
+                scope_id=SCOPE, reply_id="reply:7", reply_text="Наконец-то.", memory_cues=["harbor"],
+            )
+            assert accepted["accepted"]
+            assert not (await brain.recall_memory(SCOPE, cues=["harbor"]))["working"]
+            source = MemorySource(
+                source_id="msg:17", event_id="reply:7", channel="reply", delivery_id="sent:17",
+                observer_id="writer", author_id="writer", kind="statement", occurred_at=brain.now(),
+            )
+            assert (await brain.record_memory_source(SCOPE, source=source))["applied"]
+            assert not (await brain.record_memory_source(SCOPE, source=source))["applied"]
+            (linked,) = (await brain.recall_memory(SCOPE, cues=["harbor"]))["working"]
+            assert linked["source_id"] == source.source_id
+            assert "autobiographical" in linked["zones"]
+            turn, _ = await brain.ingest_turn(SCOPE, "tg:8", "Каким было твоё первое слово?")
+            (opening,) = turn["memory"]["working"]
+            assert opening["origin"] == linked["origin"]
+            assert opening["origin"]["author_id"] == "writer"
+            assert opening["origin"]["kind"] == "statement"
+            assert not (await brain.recall_memory(SCOPE + "0", cues=["harbor"]))["working"]
+            await brain.clear_expectations(SCOPE)
+            assert not (await brain.recall_memory(SCOPE, cues=["harbor"]))["working"]
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("kind", ["local", "cloud"])
@@ -135,6 +166,33 @@ def test_cloud_118_keeps_memory_and_home_time_when_scene_clock_is_unsupported(tm
             assert not brain.profile.scene_clock
             await brain.ingest_turn(SCOPE, "first", "Мы в Токио.", memory_cues=["city"])
             assert len(calls) == 3
+        finally:
+            await brain.shutdown()
+
+    asyncio.run(run())
+
+
+def test_cloud_119_preserves_scene_clock_when_routing_is_unsupported(tmp_path: Path) -> None:
+    def serve(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if request.method == "PUT":
+            if "memory_routing" in body:
+                return httpx.Response(422, json={"detail": "Unknown character fields: ['memory_routing']"})
+            assert body["scene_clock"] and body["memory_neurons"]
+            return httpx.Response(200, json={"revision": 1})
+        assert request.url.path == "/v1/ingest" and body["memory_cues"] == ["city"]
+        return httpx.Response(200, json={"event_applied": True})
+
+    async def run() -> None:
+        brain = CloudBrain(
+            AsyncBrainEngine(api_key="test-tenant", base_url="http://cloud", transport=httpx.MockTransport(serve)),
+            profile=replace(ENABLED, scene_clock=True, memory_routing=True), appraiser=None,
+            life_store=AsyncSQLiteStateStore(str(tmp_path / "old_cloud.db")),
+        )
+        try:
+            await brain.start()
+            assert brain.profile.scene_clock and brain.profile.memory_neurons and not brain.profile.memory_routing
+            await brain.ingest_turn(SCOPE, "first", "Мы в Токио.", memory_cues=["city"])
         finally:
             await brain.shutdown()
 

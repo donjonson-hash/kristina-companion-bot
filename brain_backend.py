@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote
 
-from kristina_brain import AsyncSQLiteStateStore, BrainEngine, PersonaProfile
+from kristina_brain import AsyncSQLiteStateStore, BrainEngine, MemorySource, PersonaProfile
 from kristina_brain.artifacts import CreativeArtifact
 from kristina_brain.characters import profile_to_dict
 from kristina_brain.emotions import AsyncEmotionalCore
@@ -149,6 +149,9 @@ class LocalBrain:
     async def recall_memory(self, scope_id: str, **fields: Any) -> dict[str, Any]:
         return await self.engine.recall_memory(scope_id, **fields)
 
+    async def record_memory_source(self, scope_id: str, *, source: MemorySource) -> dict[str, Any]:
+        return await self.engine.record_memory_source(scope_id, source=source)
+
     async def remember_intention(self, scope_id: str, **fields: Any) -> dict[str, Any]:
         return await self.engine.remember_intention(scope_id, **fields)
 
@@ -179,10 +182,12 @@ class LocalBrain:
         return {m.name: float(m.deviation) for m in modes}
 
     async def record_assistant_reply(
-        self, *, scope_id: str, reply_id: str, reply_text: str, is_proactive: bool = False
+        self, *, scope_id: str, reply_id: str, reply_text: str, is_proactive: bool = False,
+        memory_cues: list[str] | None = None,
     ) -> dict[str, Any]:
         return await self.engine.record_assistant_reply(
-            scope_id=scope_id, reply_id=reply_id, reply_text=reply_text, is_proactive=is_proactive
+            scope_id=scope_id, reply_id=reply_id, reply_text=reply_text, is_proactive=is_proactive,
+            memory_cues=memory_cues,
         )
 
     async def heartbeat_tick(self, *, scope_id: str, commit_proactive_send: bool = False) -> dict[str, Any]:
@@ -274,8 +279,8 @@ class CloudBrain:
         try:
             await self.client.set_character("__default__", sheet)
         except BrainValidationError as exc:
-            # 1.18 поддерживает память без часов сцены. Старые серверы могут отвергнуть оба поля.
-            optional = ("scene_clock", "memory_neurons")
+            # 1.19 и 1.20 поддерживают часы сцены, 1.18 только нейроны памяти.
+            optional = ("scene_clock", "memory_neurons", "memory_routing")
             if not exc.detail.startswith("Unknown character fields:") or not any(
                 repr(field) in exc.detail for field in optional
             ):
@@ -283,16 +288,18 @@ class CloudBrain:
             for field in optional:
                 if repr(field) in exc.detail:
                     sheet.pop(field)
-            if not sheet.get("memory_neurons"):
+            if "memory_neurons" not in sheet:
                 sheet.pop("scene_clock", None)
+                sheet.pop("memory_routing", None)
             if not sheet["governor_in_decisions"] and not sheet["governor_axes"]:
                 for field in ("governor_in_decisions", "governor_axes"):
                     if repr(field) in exc.detail:
                         sheet.pop(field)
-            logger.warning("Older BrainEngine Cloud profile, using home clock")
+            disabled = {field: False for field in optional if field not in sheet}
+            logger.warning("Older BrainEngine Cloud profile, disabling %s", ", ".join(disabled))
             await self.client.set_character("__default__", sheet)
-            self._profile = replace(self._profile, scene_clock=False)
-        self._automatic_memory = bool(sheet.get("memory_neurons"))
+            self._profile = replace(self._profile, **disabled)
+        self._automatic_memory = bool(sheet.get("memory_neurons") or sheet.get("memory_routing"))
 
     async def shutdown(self) -> None:
         await self.client.aclose()
@@ -374,6 +381,9 @@ class CloudBrain:
     async def recall_memory(self, scope_id: str, **fields: Any) -> dict[str, Any]:
         return await self._memory_request("POST", "memory/recall", scope_id, fields)
 
+    async def record_memory_source(self, scope_id: str, *, source: MemorySource) -> dict[str, Any]:
+        return await self._memory_request("POST", "memory/source", scope_id, source.model_dump(mode="json"))
+
     async def remember_intention(self, scope_id: str, **fields: Any) -> dict[str, Any]:
         if isinstance(fields.get("not_before"), datetime):
             fields["not_before"] = fields["not_before"].isoformat()
@@ -405,8 +415,15 @@ class CloudBrain:
         return {str(m["name"]): float(m.get("deviation", 0.0)) for m in state.get("modes") or []}
 
     async def record_assistant_reply(
-        self, *, scope_id: str, reply_id: str, reply_text: str, is_proactive: bool = False
+        self, *, scope_id: str, reply_id: str, reply_text: str, is_proactive: bool = False,
+        memory_cues: list[str] | None = None,
     ) -> dict[str, Any]:
+        if memory_cues and self.profile.memory_routing:
+            # В SDK 0.6.1 у reply ещё нет memory_cues. Не повторять отправку хода.
+            return await self._memory_request("POST", "reply", scope_id, {
+                "reply_id": reply_id, "reply_text": reply_text[:8000],
+                "is_proactive": is_proactive, "memory_cues": memory_cues,
+            })
         return await self.client.reply(scope_id, reply_id, reply_text[:8000], is_proactive=is_proactive)
 
     async def heartbeat_tick(self, *, scope_id: str, commit_proactive_send: bool = False) -> dict[str, Any]:
