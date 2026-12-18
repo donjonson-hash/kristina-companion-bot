@@ -145,6 +145,7 @@ MEMORY_DATE_REFRESH_MINUTES = int(os.getenv("MEMORY_DATE_REFRESH_MINUTES", "15")
 EVENT_REMINDER_FROM_HOUR = int(os.getenv("EVENT_REMINDER_FROM_HOUR", "10"))
 EVENT_REMINDER_TO_HOUR = int(os.getenv("EVENT_REMINDER_TO_HOUR", "21"))
 
+from channel_promo import OncePerDay, channel_button, limit_nudge_text
 from stars_billing import (
     SCENE_OPENERS,
     attach_to_entitlement_store,
@@ -158,6 +159,7 @@ STARS_SERVICE = create_service_from_env()
 attach_to_entitlement_store(STORE, STARS_SERVICE)
 DREAM_STORE = DreamDiaryStore(DREAM_DIARY_DB)
 MORNING_DREAMS_TICK = None
+CHANNEL_NUDGE_GATE = OncePerDay()
 # Мозг Кристины: встроенный движок или облако BrainEngine (COMPANION_BRAIN_BACKEND, ADR-0005).
 BRAIN: LocalBrain | CloudBrain | None = None
 PROACTIVE_TASK: asyncio.Task[None] | None = None
@@ -1087,6 +1089,20 @@ def _deliver_paced(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: 
     DELIVERY.submit(chat_id, job, create_task=lambda coro: context.application.create_task(coro, update=update))
 
 
+def _channel_markup(lang: str) -> InlineKeyboardMarkup | None:
+    btn = channel_button(lang)
+    return InlineKeyboardMarkup([[InlineKeyboardButton(btn["text"], url=btn["url"])]]) if btn else None
+
+
+async def _send_channel_nudge(bot, chat_id: int, user_id: int, lang: str) -> None:
+    """После пейволла раз в сутки предлагает канал, если он настроен."""
+    markup = _channel_markup(lang)
+    if markup is None or not CHANNEL_NUDGE_GATE.take(user_id):
+        return
+    with contextlib.suppress(Exception):
+        await bot.send_message(chat_id=chat_id, text=limit_nudge_text(lang), reply_markup=markup)
+
+
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     msg = update.effective_message
@@ -1106,13 +1122,17 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if lang != "ru":
         tier_en = "Pro ✨ (Unlimited rhythm & Morning Dream Diary)" if STORE.is_pro(user.id) else "Free (15 messages/day)"
-        await msg.reply_text(f"Hey! Glad you're here. Your plan: {tier_en}.\nTell me how your day is going — I'll remember every detail.")
+        await msg.reply_text(
+            f"Hey! Glad you're here. Your plan: {tier_en}.\nTell me how your day is going — I'll remember every detail.",
+            reply_markup=_channel_markup(lang),
+        )
         return
 
     tier = "Pro ✨ (безлимит и проактивность)" if STORE.is_pro(user.id) else "Free (15 сообщений/день)"
     await msg.reply_text(
         f"Привет! Рада тебя видеть. Твой тариф: {tier}.\n"
-        "Напиши, как проходит твой день — я всё запомню."
+        "Напиши, как проходит твой день — я всё запомню.",
+        reply_markup=_channel_markup(lang),
     )
 
 
@@ -1154,6 +1174,7 @@ async def scene_pick_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     quota = STORE.check_and_consume_quota(user.id, action="chat", lang=lang)
     if not quota.allowed:
         await STARS_SERVICE.send_paywall_prompt(chat_id=query.message.chat_id, user_id=user.id, lang=lang)
+        await _send_channel_nudge(context.bot, query.message.chat_id, user.id, lang)
         return
     with contextlib.suppress(Exception):
         await context.bot.send_chat_action(chat_id=query.message.chat_id, action=ChatAction.TYPING)
@@ -1261,6 +1282,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     quota = STORE.check_and_consume_quota(user.id, action="chat", lang=lang)
     if not quota.allowed:
         await STARS_SERVICE.send_paywall_prompt(chat_id=msg.chat_id, user_id=user.id, lang=lang)
+        await _send_channel_nudge(context.bot, msg.chat_id, user.id, lang)
         return
 
     started = time.monotonic()
@@ -1344,6 +1366,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     quota = STORE.check_and_consume_quota(user.id, action="chat", lang=v_lang)
     if not quota.allowed:
         await STARS_SERVICE.send_paywall_prompt(chat_id=msg.chat_id, user_id=user.id, lang=v_lang)
+        await _send_channel_nudge(context.bot, msg.chat_id, user.id, v_lang)
         return
 
     started = time.monotonic()
