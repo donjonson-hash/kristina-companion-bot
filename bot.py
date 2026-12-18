@@ -155,6 +155,7 @@ from stars_billing import (
     create_service_from_env,
     register_ptb_handlers,
 )
+from start_sources import SourceLog, format_report
 
 STORE = EntitlementStore()
 STARS_SERVICE = create_service_from_env()
@@ -311,6 +312,7 @@ HISTORY = PersistentChatHistory(CHAT_HISTORY_DB)
 MEMORY = LongMemoryStore(CHAT_HISTORY_DB)
 # Что уже сделано за сутки (текст Кристины, ночная консолидация) — переживает перезапуск.
 MARKS = DailyMarks(CHAT_HISTORY_DB)
+SOURCES = SourceLog(CHAT_HISTORY_DB)
 CHANNEL_DREAMS = ChannelDreamPoster(MARKS)
 
 
@@ -1142,6 +1144,10 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if context.args and context.args[0].startswith("sub_"):
         _, activation_msg = STORE.redeem_activation_token(user.id, context.args[0], lang=lang)
         await msg.reply_text(activation_msg)
+    elif context.args:
+        # Метка источника из ссылки t.me/<бот>?start=<метка>; запоминается только первая.
+        with contextlib.suppress(Exception):
+            SOURCES.record(user.id, context.args[0])
 
     if not STORE.is_age_verified(user.id):
         btn_lbl = "Мне уже есть 18 лет" if lang == "ru" else "I am 18 or older"
@@ -1163,6 +1169,15 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "Напиши, как проходит твой день — я всё запомню.",
         reply_markup=_channel_markup(lang),
     )
+
+
+async def sources_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Только для админов: сколько людей пришло по каждой метке ?start=."""
+    user = update.effective_user
+    msg = update.effective_message
+    if not user or not msg or user.id not in STORE.admin_ids:
+        return
+    await msg.reply_text(format_report(SOURCES.counts(days=7), SOURCES.counts(days=30), SOURCES.counts()))
 
 
 async def age_confirm_cb(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1483,6 +1498,7 @@ def main() -> None:
     app.add_handler(CommandHandler("proactive_check", proactive_check_cmd))
     app.add_handler(CommandHandler("tts", tts_cmd))
     app.add_handler(CommandHandler("clear", clear_cmd))
+    app.add_handler(CommandHandler("sources", sources_cmd))
     global MORNING_DREAMS_TICK
     MORNING_DREAMS_TICK = register_dream_handlers(
         app,
