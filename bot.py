@@ -145,6 +145,7 @@ MEMORY_DATE_REFRESH_MINUTES = int(os.getenv("MEMORY_DATE_REFRESH_MINUTES", "15")
 EVENT_REMINDER_FROM_HOUR = int(os.getenv("EVENT_REMINDER_FROM_HOUR", "10"))
 EVENT_REMINDER_TO_HOUR = int(os.getenv("EVENT_REMINDER_TO_HOUR", "21"))
 
+from channel_dreams import CHANNEL_PERSONA, ChannelDreamPoster
 from channel_promo import OncePerDay, channel_button, limit_nudge_text
 from stars_billing import (
     SCENE_OPENERS,
@@ -301,6 +302,7 @@ HISTORY = PersistentChatHistory(CHAT_HISTORY_DB)
 MEMORY = LongMemoryStore(CHAT_HISTORY_DB)
 # Что уже сделано за сутки (текст Кристины, ночная консолидация) — переживает перезапуск.
 MARKS = DailyMarks(CHAT_HISTORY_DB)
+CHANNEL_DREAMS = ChannelDreamPoster(MARKS)
 
 
 def _derive_base_url(completions_url: str) -> str:
@@ -374,8 +376,8 @@ def _user_today(world_ctx: dict[str, Any] | None) -> date:
     return _user_now(world_ctx).date()
 
 
-async def _persona_prompt(user_id: int, today: date | None = None, *, memory: LongMemory | None = None) -> str:
-    """Персона + биография и текст в работе + память о собеседнике (без блока состояния)."""
+async def _kristina_life() -> str:
+    """Биография, текст в работе, исход её дня и истории близких: только жизнь Кристины."""
     draft_line = ""
     if BRAIN is not None:
         try:
@@ -387,7 +389,12 @@ async def _persona_prompt(user_id: int, today: date | None = None, *, memory: Lo
     if BRAIN is not None and PEOPLE:
         with contextlib.suppress(Exception):
             people_history = await recent_people_stories(BRAIN)
-    life = life_block(BIOGRAPHY, draft_line, draft_day, PEOPLE, people_history)
+    return life_block(BIOGRAPHY, draft_line, draft_day, PEOPLE, people_history)
+
+
+async def _persona_prompt(user_id: int, today: date | None = None, *, memory: LongMemory | None = None) -> str:
+    """Персона + биография и текст в работе + память о собеседнике (без блока состояния)."""
+    life = await _kristina_life()
     stored = memory if memory is not None else MEMORY.get(user_id)
     live = HISTORY.scene_snapshot(user_id, stored)
     return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(live, today)
@@ -890,6 +897,13 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
                         logger.exception("Proactive tick failed for user %s", user_id)
                 if MORNING_DREAMS_TICK is not None:
                     await MORNING_DREAMS_TICK()
+                # Сон дня в публичном канале строится только из жизни Кристины, без переписки собеседников.
+                await CHANNEL_DREAMS.tick(
+                    persona_prompt=CHANNEL_PERSONA,
+                    get_life=_kristina_life,
+                    call_llm=_call_llm,
+                    send=lambda chat_id, text: application.bot.send_message(chat_id=chat_id, text=text),
+                )
                 with contextlib.suppress(Exception):
                     await STARS_SERVICE.run_due_funnel_followups()
         except asyncio.CancelledError:
