@@ -112,6 +112,7 @@ BRAIN_STATE_DB = os.getenv("COMPANION_BRAIN_DB", str(DATA_DIR / "companion_brain
 # учится на ней (один сон за ночь; дневник снов берёт его отчёт). 1 — включено.
 ADAPTIVE_LEARNING = os.getenv("COMPANION_ADAPTIVE_LEARNING", "0").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_NEURONS = os.getenv("COMPANION_MEMORY_NEURONS", "1").strip().lower() in ("1", "true", "yes", "on")
+OPENING_RECALL = MEMORY_NEURONS and os.getenv("COMPANION_OPENING_RECALL", "0").strip() == "1"
 SCENE_CLOCK = os.getenv("COMPANION_SCENE_CLOCK", "1").strip().lower() in ("1", "true", "yes", "on")
 CHAT_HISTORY_DB = os.getenv("COMPANION_HISTORY_DB", str(DATA_DIR / "companion_history.db"))
 DREAM_DIARY_DB = os.getenv("COMPANION_DREAMS_DB", str(DATA_DIR / "companion_dreams.db"))
@@ -173,7 +174,7 @@ class PersistentChatHistory:
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
         self.experience = ExperienceLog(db_path)
-        self.neurons = MemoryBridge(db_path)
+        self.neurons = MemoryBridge(db_path, opening_recall=OPENING_RECALL)
         self._lock = threading.Lock()
         with self._lock, self._connect() as conn:
             conn.executescript(
@@ -224,8 +225,16 @@ class PersistentChatHistory:
             )
             if not cursor.rowcount:
                 return None
-            self.experience.delivered(conn, user_id, int(cursor.lastrowid), receipt.focus)
-            return int(cursor.lastrowid)
+            message_id = int(cursor.lastrowid)
+            self.experience.delivered(conn, user_id, message_id, receipt.focus)
+            if self.neurons.opening_recall and receipt.update_id is not None:
+                # Only a direct reply actually sent to this user, including a scene starter.
+                try:
+                    self.neurons.note_opening(conn, user_id, message_id, receipt.incoming_id,
+                                              receipt.update_id, receipt.synthetic)
+                except sqlite3.Error as exc:
+                    logger.warning("Opening reference unavailable (%s)", type(exc).__name__)
+            return message_id
 
     def recent(self, tg_user_id: int, limit: int = HISTORY_MAX_TURNS) -> list[dict[str, str]]:
         with self._lock, self._connect() as conn:
@@ -521,9 +530,15 @@ async def _memory_context(
             labels = cues(scope, last)
             if labels:
                 previous = None  # Поиск по последним словам после разрешения отправки, без второго тика.
-        return await HISTORY.neurons.context(
+        data = await HISTORY.neurons.context(
             BRAIN, scope, user_id, scene, labels=labels, memory=previous, exclude=exclude, question=question,
         )
+        if HISTORY.neurons.opening_recall and incoming is not None:
+            try:
+                data.update(HISTORY.neurons.opening(user_id, question, incoming[0], HISTORY_MAX_TURNS))
+            except sqlite3.Error as exc:
+                logger.warning("Opening recall unavailable (%s)", type(exc).__name__)
+        return data
     except Exception:
         logger.exception("Memory unavailable, keeping local continuity")
         return {}
