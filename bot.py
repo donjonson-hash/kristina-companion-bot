@@ -24,6 +24,7 @@ import httpx
 from dotenv import load_dotenv
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
+from telegram.error import BadRequest, NetworkError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -739,6 +740,55 @@ async def _call_llm(messages: list[dict[str, str]], max_tokens: int = 2500) -> s
         return content
 
 
+async def _confirm_slot(scope_id: str, reservation_id: str | None, delivery_id: str) -> None:
+    """Сообщает ядру, что Telegram принял сообщение: только такие доставки участвуют в самообучении."""
+    if BRAIN is None or not reservation_id:
+        return
+    try:
+        await BRAIN.confirm_proactive_delivery(scope_id, reservation_id=reservation_id, delivery_id=delivery_id)
+    except Exception:
+        # Сообщение уже у собеседника. Без квитанции ядро не учится на нём, остальное работает.
+        logger.exception("Could not confirm proactive delivery for scope=%s", scope_id)
+
+
+async def _release_slot(scope_id: str, reservation_id: str) -> None:
+    """Закрывает резерв, по которому сообщение точно не ушло. Кулдаун и лимит попыток остаются."""
+    if BRAIN is None:
+        return
+    try:
+        await BRAIN.cancel_proactive_slot(scope_id, reservation_id=reservation_id)
+    except Exception:
+        logger.exception("Could not cancel proactive slot for scope=%s", scope_id)
+
+
+async def _send_reserved(
+    app_obj: Application,
+    user_id: int,
+    scope_id: str,
+    recent: list[dict[str, str]],
+    tick: dict[str, Any] | None,
+    reservation_id: str | None,
+    reason_note: str = "",
+) -> bool:
+    """Отправка по занятому слоту: доставку подтверждаем, отказ и явный сбой отменяют резерв.
+
+    При обрыве связи неизвестно, дошло ли сообщение. Такой резерв остаётся открытым, и ядро
+    закроет его при следующем слоте: ложная квитанция или отмена были бы хуже.
+    """
+    try:
+        sent = await _send_proactive_now(
+            app_obj, user_id, scope_id, recent, tick, reason_note=reason_note, reservation_id=reservation_id
+        )
+    except Exception as exc:
+        uncertain = isinstance(exc, NetworkError) and not isinstance(exc, BadRequest)
+        if reservation_id and not uncertain:
+            await _release_slot(scope_id, reservation_id)
+        raise
+    if reservation_id and not sent:
+        await _release_slot(scope_id, reservation_id)
+    return sent
+
+
 async def _send_proactive_now(
     app_obj: Application,
     user_id: int,
@@ -747,6 +797,7 @@ async def _send_proactive_now(
     tick: dict[str, Any] | None,
     reason_note: str = "",
     extra_lines: tuple[str, ...] = (),
+    reservation_id: str | None = None,
 ) -> bool:
     """Пишет и отправляет проактивное сообщение. Решение и слот — на вызывающем.
 
@@ -809,7 +860,9 @@ async def _send_proactive_now(
         return False
     if not current():
         return False
-    await app_obj.bot.send_message(chat_id=user_id, text=proactive_text)
+    message = await app_obj.bot.send_message(chat_id=user_id, text=proactive_text)
+    # Сразу после отправки: быстрый ответ собеседника не должен обогнать квитанцию.
+    await _confirm_slot(scope_id, reservation_id, f"tg:{user_id}:{message.message_id}")
     await _delivered(user_id, Receipt(position, focus), proactive_text,
                      accepted_proactive=proactive_id if recorded.get("accepted") is True else None)
     return True
@@ -863,13 +916,14 @@ async def _send_event_reminder_if_due(application: Application, user_id: int, re
 
     # Слот ядра: не пишет второй раз подряд, пока ждёт ответа, и делит суточный лимит
     # и кулдаун с обычными первыми сообщениями (ядро 1.11.1+).
-    if not await BRAIN.claim_proactive_slot(scope_id, intention="event"):
+    slot = await BRAIN.claim_proactive_slot(scope_id, intention="event")
+    if not slot.get("claimed"):
         return False
 
     day, event, phase = pending[0]
     last_user_txt = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
-    sent = await _send_proactive_now(
-        application, user_id, scope_id, recent, None,
+    sent = await _send_reserved(
+        application, user_id, scope_id, recent, None, slot.get("reservation_id"),
         reason_note=_event_reason(event.label, phase, detect_user_lang(None, last_user_txt)),
     )
     # отметка ставится и при отказе ядра (повтор вопроса), чтобы не пытаться снова весь день
@@ -895,7 +949,7 @@ async def _send_proactive_if_due(application: Application, user_id: int, recent:
         return False
     eff = tick.get("effective_decision", {})
     logger.info("Heartbeat uid=%s action=%s intent=%s score=%s", user_id, eff.get("action"), eff.get("intention"), eff.get("score"))
-    sent = await _send_proactive_now(application, user_id, scope_id, recent, tick)
+    sent = await _send_reserved(application, user_id, scope_id, recent, tick, tick.get("reservation_id"))
     if sent:
         logger.info("Sent proactive message to user %s", user_id)
     return sent
