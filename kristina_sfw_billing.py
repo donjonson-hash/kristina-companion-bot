@@ -315,6 +315,20 @@ class EntitlementStore:
                 (now, tg_user_id),
             )
 
+    def erase_profile(self, tg_user_id: int) -> None:
+        """Удаляет сведения о человеке, кроме подписок и счётчиков лимитов.
+
+        Счётчики остаются, иначе удаление данных обнуляло бы бесплатный лимит. Без отметки
+        о возрасте фоновые сообщения не приходят, пока человек сам не вернётся.
+        """
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE users SET age_verified = 0, age_verified_at = NULL WHERE tg_user_id = ?", (tg_user_id,)
+            )
+            conn.execute(
+                "DELETE FROM daily_usage WHERE tg_user_id = ? AND day_utc <> ?", (tg_user_id, _utc_day_key())
+            )
+
     def is_pro(self, tg_user_id: int) -> bool:
         if tg_user_id in self.admin_ids:
             return True

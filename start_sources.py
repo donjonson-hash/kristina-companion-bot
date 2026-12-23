@@ -57,6 +57,10 @@ class SourceLog:
             )
             return cur.rowcount == 1
 
+    def erase(self, tg_user_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM start_sources WHERE tg_user_id = ?", (tg_user_id,))
+
     def counts(self, days: int | None = None, now: datetime | None = None) -> list[tuple[str, int]]:
         """Сколько людей пришло с каждой метки (за последние days дней или за всё время)."""
         query = "SELECT source, COUNT(*) FROM start_sources"

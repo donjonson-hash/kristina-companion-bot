@@ -39,7 +39,7 @@ from kristina_brain import (
     HTTPXChatCompletionsProvider,
     PersonaProfile,
 )
-from brain_backend import CloudBrain, LocalBrain, create_brain
+from brain_backend import CloudBrain, LocalBrain, create_brain, erase_unused_local_state
 from brain_context import (
     axis_baseline,
     claim_proactive_slot,
@@ -53,6 +53,7 @@ from brain_context import (
 from companion_appraisal import Counterpart
 from companion_memory import MemoryBridge, cues
 from daily_marks import DRAFT_KEY, DailyMarks, previous_day, sleep_key, utc_day
+from data_erasure import UserGates, register_erasure_handlers
 from dream_diary import DreamDiaryStore, register_dream_handlers
 from long_memory import (
     LongMemory,
@@ -172,6 +173,9 @@ DELIVERY = DeliveryQueue()
 BIOGRAPHY = load_biography(BIOGRAPHY_PATH)
 PEOPLE, PEOPLE_NAMES = load_people(PEOPLE_PATH)
 APPRAISAL_LLM: Any = None  # провайдер модели оценки; им же обновляется память о собеседнике
+USER_GATES = UserGates()
+# Сколько команда удаления ждёт ответ в пути и фоновый проход, прежде чем попросить повторить.
+ERASE_WAIT_SECONDS = 60.0
 _MEMORY_BUSY: set[int] = set()
 _MEMORY_DATE_REFRESHED: dict[int, float] = {}
 
@@ -295,6 +299,12 @@ class PersistentChatHistory:
             conn.execute("DELETE FROM messages WHERE tg_user_id = ?", (tg_user_id,))
             self.experience.clear(conn, tg_user_id)
             self.neurons.clear(conn, tg_user_id)
+
+    def erase(self, tg_user_id: int) -> None:
+        """clear() плюс настройки человека."""
+        self.clear(tg_user_id)
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM user_prefs WHERE tg_user_id = ?", (tg_user_id,))
 
     def is_tts_enabled(self, tg_user_id: int) -> bool:
         with self._lock, self._connect() as conn:
@@ -955,6 +965,28 @@ async def _send_proactive_if_due(application: Application, user_id: int, recent:
     return sent
 
 
+async def _proactive_pass(application: Application, user_id: int) -> None:
+    """Фоновый проход для одного человека. Проверки — уже под замком: данные могли удалить."""
+    if not STORE.is_age_verified(user_id):
+        return
+    recent = HISTORY.recent(user_id, limit=10)
+    if not recent:
+        return
+    scope_id = f"companion:{hash_telegram_user(user_id)}"
+    try:
+        await _consolidate_once_today(scope_id)
+        await _feel_draft_day_once(scope_id)
+        # Кристина обдумывает тему, которая зацепила её в прошлом разговоре.
+        await think_over_intention(
+            BRAIN, scope_id, _call_llm, BIOGRAPHY, recent,
+            is_active=lambda key: HISTORY.experience.active_intention(user_id, key),
+        )
+        if not await _send_event_reminder_if_due(application, user_id, recent):
+            await _send_proactive_if_due(application, user_id, recent)
+    except Exception:
+        logger.exception("Proactive tick failed for user %s", user_id)
+
+
 async def _proactive_heartbeat_loop(application: Application) -> None:
     await asyncio.sleep(45)
     while True:
@@ -962,24 +994,8 @@ async def _proactive_heartbeat_loop(application: Application) -> None:
             if BRAIN is not None and LLM_API_KEY:
                 await _advance_draft_once_today()
                 for user_id in STORE.get_active_pro_user_ids():
-                    if not STORE.is_age_verified(user_id):
-                        continue
-                    recent = HISTORY.recent(user_id, limit=10)
-                    if not recent:
-                        continue
-                    scope_id = f"companion:{hash_telegram_user(user_id)}"
-                    try:
-                        await _consolidate_once_today(scope_id)
-                        await _feel_draft_day_once(scope_id)
-                        # Кристина обдумывает тему, которая зацепила её в прошлом разговоре.
-                        await think_over_intention(
-                            BRAIN, scope_id, _call_llm, BIOGRAPHY, recent,
-                            is_active=lambda key, uid=user_id: HISTORY.experience.active_intention(uid, key),
-                        )
-                        if not await _send_event_reminder_if_due(application, user_id, recent):
-                            await _send_proactive_if_due(application, user_id, recent)
-                    except Exception:
-                        logger.exception("Proactive tick failed for user %s", user_id)
+                    async with USER_GATES.hold(user_id):
+                        await _proactive_pass(application, user_id)
                 if MORNING_DREAMS_TICK is not None:
                     await MORNING_DREAMS_TICK()
                 # Сон дня в публичном канале строится только из жизни Кристины, без переписки собеседников.
@@ -1373,6 +1389,36 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await msg.reply_text("Контекст текущей сессии очищен." if lang == "ru" else "Current session context cleared.")
 
 
+async def _erase_user(user_id: int, chat_id: int) -> None:
+    """Удаляет всё о человеке по его запросу. При любой ошибке бросает исключение; повтор безопасен.
+
+    Обработчики сообщений идут по одному, поэтому новая реплика не вклинится. Сначала ждём уже
+    подготовленный ответ и фоновый проход этого человека: иначе они записали бы данные заново.
+    Ядро — первым: если облако недоступно, ещё ничего не удалено.
+    """
+    if BRAIN is None:
+        raise RuntimeError("Brain is not ready")
+    scope_id = f"companion:{hash_telegram_user(user_id)}"
+    async with asyncio.timeout(ERASE_WAIT_SECONDS) as waiting:
+        await DELIVERY.drain(chat_id)
+        async with USER_GATES.hold(user_id):
+            waiting.reschedule(None)  # начатое удаление по времени не обрываем
+            await BRAIN.erase_scope(scope_id)
+            if BRAIN.kind != "local":
+                await erase_unused_local_state(BRAIN_STATE_DB, scope_id)
+            MEMORY.clear(user_id)  # заодно отменяет начатую свёртку памяти
+            HISTORY.erase(user_id)
+            MARKS.erase(user_id, scope_id)
+            SOURCES.erase(user_id)
+            DREAM_STORE.erase(user_id)
+            STORE.erase_profile(user_id)
+            STARS_SERVICE.db.erase_profile(user_id)
+            STARS_SERVICE.pop_turn_directive(user_id)
+            STARS_SERVICE.pop_turn_footer(user_id)
+            CHANNEL_NUDGE_GATE.forget(user_id)
+            _MEMORY_DATE_REFRESHED.pop(user_id, None)
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     msg = update.effective_message
@@ -1566,6 +1612,7 @@ def main() -> None:
     app.add_handler(CommandHandler("proactive_check", proactive_check_cmd))
     app.add_handler(CommandHandler("tts", tts_cmd))
     app.add_handler(CommandHandler("clear", clear_cmd))
+    register_erasure_handlers(app, _erase_user)
     app.add_handler(CommandHandler("sources", sources_cmd))
     global MORNING_DREAMS_TICK
     MORNING_DREAMS_TICK = register_dream_handlers(
@@ -1583,6 +1630,7 @@ def main() -> None:
         get_memory_context=_memory_context,
         on_dream_delivered=_dream_delivered,
         memory_generation=MEMORY.generation,
+        user_gate=USER_GATES.hold,
         get_waking_scene=lambda uid: HISTORY.scene_snapshot(uid, MEMORY.get(uid)).continuity.facts(),
         # С самообучением Pro-собеседников усыпляет ядро; бесплатным оно сердцебиение не ведёт,
         # и их сон по-прежнему консолидируется в момент рассказа.

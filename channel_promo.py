@@ -32,6 +32,9 @@ class OncePerDay:
     def __init__(self) -> None:
         self._shown: dict[int, int] = {}
 
+    def forget(self, user_id: int) -> None:
+        self._shown.pop(user_id, None)
+
     def take(self, user_id: int, now_ts: float | None = None) -> bool:
         day = int((time.time() if now_ts is None else now_ts) // 86400)
         if self._shown.get(user_id) == day:

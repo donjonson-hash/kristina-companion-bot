@@ -161,6 +161,10 @@ class DreamDiaryStore:
                 (tg_user_id, kind, tag, dream_text, now),
             )
 
+    def erase(self, tg_user_id: int) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute("DELETE FROM dream_deliveries WHERE tg_user_id = ?", (tg_user_id,))
+
     def user_dream_stats(self, tg_user_id: int) -> tuple[int, datetime | None]:
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -324,6 +328,7 @@ def register_dream_handlers(
     get_memory_context: Callable[[int], Awaitable[dict[str, object]]] | None = None,
     memory_generation: Callable[[int], int] | None = None,
     on_dream_delivered: Callable[[int, int, str, bool], Awaitable[None]] | None = None,
+    user_gate: Callable[[int], contextlib.AbstractAsyncContextManager[None]] | None = None,
 ) -> Callable[[], Awaitable[None]]:
     """Register `/dream` + admin `/adddream` video uploader and return morning tick coroutine.
 
@@ -335,6 +340,7 @@ def register_dream_handlers(
     get_memory_context(uid) — воспоминания с указанием источника.
     memory_generation(uid) — номер сессии, меняется при /clear.
     on_dream_delivered(uid, message_id, text, automatic) — сон без рекламы после доставки.
+    user_gate(uid) — не даёт утреннему проходу и удалению данных человека идти одновременно.
     """
 
     def _generation(uid: int) -> int | None:
@@ -491,6 +497,63 @@ def register_dream_handlers(
     application.add_handler(MessageHandler((filters.VIDEO | filters.ANIMATION) & filters.CaptionRegex(r"^/adddream"), add_dream_clip_handler))
     application.add_handler(CommandHandler("dream", dream_cmd))
 
+    async def morning_dream(uid: int, now: datetime, engine: Any, clips: dict[str, str]) -> None:
+        if not entitlement_store.is_age_verified(uid):
+            return
+        is_pro = entitlement_store.is_pro(uid)
+        sent_count, last_dt = dream_store.user_dream_stats(uid)
+
+        if is_pro:
+            if last_dt and (now - last_dt) < timedelta(hours=PRO_DREAM_COOLDOWN_HOURS):
+                return
+            teaser_only = False
+            kind = "auto_pro"
+        else:
+            # Free funnel: 1st morning = full demo dream; 2nd morning (after 48h) = teaser + Pro CTA; then stop
+            if sent_count == 0:
+                teaser_only = False
+                kind = "auto_free_demo"
+            elif sent_count == 1 and last_dt and (now - last_dt) >= timedelta(hours=48):
+                teaser_only = True
+                kind = "auto_free_teaser"
+            else:
+                return
+
+        # Путешествие Кристины сдвигает только её окно пробуждения.
+        scope_id = f"companion:{hash_telegram_user(uid)}"
+        world_ctx = None
+        if engine is not None:
+            with contextlib.suppress(Exception):
+                world_ctx = await engine.get_world_context(scope_id=scope_id)
+        if not is_dream_morning(
+            now,
+            world_ctx,
+            utc_start=DREAM_MORNING_UTC_START,
+            utc_end=DREAM_MORNING_UTC_END,
+            local_start=DREAM_LOCAL_MORNING_START,
+            local_end=DREAM_LOCAL_MORNING_END,
+            home_timezone=getattr(getattr(engine, "profile", None), "timezone", None),
+        ):
+            return
+
+        # Сон — непрошеное сообщение: если ядро хочет тишины, он сегодня не уходит.
+        # Не удалось проверить — тоже не шлём; следующая попытка будет на следующем проходе.
+        if engine is not None:
+            try:
+                quiet = await silence_reason(engine, scope_id)
+            except Exception:
+                logger.exception("Silence check failed for morning dream, user %s", uid)
+                return
+            if quiet:
+                logger.info("Morning dream skipped for user %s: %s", uid, quiet)
+                return
+
+        try:
+            await _share_dream(uid, uid, engine, clips, is_pro=is_pro, teaser=teaser_only,
+                               kind=kind, automatic=True)
+        except Exception:
+            logger.exception("Morning dream failed for user %s", uid)
+
     async def run_morning_dreams_tick() -> None:
         now = _utc_now()
         engine = get_brain_engine()
@@ -506,60 +569,9 @@ def register_dream_handlers(
 
         clips = dream_store.list_clips()
         for uid in active_uids:
-            if not entitlement_store.is_age_verified(uid):
-                continue
-            is_pro = entitlement_store.is_pro(uid)
-            sent_count, last_dt = dream_store.user_dream_stats(uid)
-
-            if is_pro:
-                if last_dt and (now - last_dt) < timedelta(hours=PRO_DREAM_COOLDOWN_HOURS):
-                    continue
-                teaser_only = False
-                kind = "auto_pro"
-            else:
-                # Free funnel: 1st morning = full demo dream; 2nd morning (after 48h) = teaser + Pro CTA; then stop
-                if sent_count == 0:
-                    teaser_only = False
-                    kind = "auto_free_demo"
-                elif sent_count == 1 and last_dt and (now - last_dt) >= timedelta(hours=48):
-                    teaser_only = True
-                    kind = "auto_free_teaser"
-                else:
-                    continue
-
-            # Путешествие Кристины сдвигает только её окно пробуждения.
-            scope_id = f"companion:{hash_telegram_user(uid)}"
-            world_ctx = None
-            if engine is not None:
-                with contextlib.suppress(Exception):
-                    world_ctx = await engine.get_world_context(scope_id=scope_id)
-            if not is_dream_morning(
-                now,
-                world_ctx,
-                utc_start=DREAM_MORNING_UTC_START,
-                utc_end=DREAM_MORNING_UTC_END,
-                local_start=DREAM_LOCAL_MORNING_START,
-                local_end=DREAM_LOCAL_MORNING_END,
-                home_timezone=getattr(getattr(engine, "profile", None), "timezone", None),
-            ):
-                continue
-
-            # Сон — непрошеное сообщение: если ядро хочет тишины, он сегодня не уходит.
-            # Не удалось проверить — тоже не шлём; следующая попытка будет на следующем проходе.
-            if engine is not None:
-                try:
-                    quiet = await silence_reason(engine, scope_id)
-                except Exception:
-                    logger.exception("Silence check failed for morning dream, user %s", uid)
-                    continue
-                if quiet:
-                    logger.info("Morning dream skipped for user %s: %s", uid, quiet)
-                    continue
-
-            try:
-                await _share_dream(uid, uid, engine, clips, is_pro=is_pro, teaser=teaser_only,
-                                   kind=kind, automatic=True)
-            except Exception:
-                logger.exception("Morning dream failed for user %s", uid)
+            async with user_gate(uid) if user_gate is not None else contextlib.nullcontext():
+                # Пока ждали очереди, человек мог удалить свои данные.
+                if history_store.recent(uid, limit=1):
+                    await morning_dream(uid, now, engine, clips)
 
     return run_morning_dreams_tick
