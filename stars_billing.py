@@ -671,6 +671,12 @@ class StarsLedgerDB:
                 "recent_transactions": [dict(t) for t in txs],
             }
 
+    def erase_profile(self, user_id: int) -> None:
+        """Удаляет историю показов оплаты и время активности. Платежи, баланс и обращения остаются."""
+        with self._connect() as conn:
+            conn.execute("DELETE FROM funnel_state WHERE user_id = ?", (user_id,))
+            conn.execute("UPDATE user_entitlements SET last_user_activity_ts = 0 WHERE user_id = ?", (user_id,))
+
     def create_support_ticket(
         self, user_id: int, username: str, message_text: str, now_ts: int | None = None
     ) -> tuple[int, str]:
@@ -1192,6 +1198,7 @@ class StarsBillingService:
                 [
                     {"command": "shop", "description": "Kristina Affection Pass & Star Packs"},
                     {"command": "paysupport", "description": "Star payment & refund support"},
+                    {"command": "delete_my_data", "description": "Delete my data"},
                 ],
             ),
             (
@@ -1199,6 +1206,7 @@ class StarsBillingService:
                 [
                     {"command": "shop", "description": "Подписка и пакеты Telegram Stars"},
                     {"command": "paysupport", "description": "Поддержка по оплатам и возвратам"},
+                    {"command": "delete_my_data", "description": "Удалить мои данные"},
                 ],
             ),
         ):

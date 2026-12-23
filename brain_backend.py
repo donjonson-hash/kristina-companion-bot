@@ -19,6 +19,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -163,6 +164,10 @@ class LocalBrain:
 
     async def clear_expectations(self, scope_id: str) -> dict[str, Any]:
         return await self.engine.clear_expectations(scope_id)
+
+    async def erase_scope(self, scope_id: str) -> dict[str, Any]:
+        """Все данные одного человека, а не только память сцены. Повтор безопасен."""
+        return await self.engine.erase_scope(scope_id)
 
     async def get_world_context(self, *, scope_id: str) -> dict[str, Any]:
         return await self.engine.get_world_context(scope_id=scope_id)
@@ -408,6 +413,10 @@ class CloudBrain:
     async def clear_expectations(self, scope_id: str) -> dict[str, Any]:
         return await self._memory_request("DELETE", "expectations", scope_id)
 
+    async def erase_scope(self, scope_id: str) -> dict[str, Any]:
+        """Нужно облако 1.23+. На более старом запрос отклоняется, и бот сообщает о неудаче."""
+        return await self._memory_request("DELETE", "scope", scope_id)
+
     async def get_world_context(self, *, scope_id: str) -> dict[str, Any]:
         state = await self.client.state(scope_id)
         return dict(state.get("world_context") or {})
@@ -511,6 +520,18 @@ class CloudBrain:
         )
         await self.life_store.upsert_artifact(art)
         return art
+
+
+async def erase_unused_local_state(local_db: str, scope_id: str) -> None:
+    """После перехода на облако прежняя локальная база остаётся на диске вместе с состоянием людей."""
+    if not Path(local_db).is_file():
+        return
+    engine = BrainEngine(AsyncSQLiteStateStore(local_db))
+    await engine.start()
+    try:
+        await engine.erase_scope(scope_id)
+    finally:
+        await engine.shutdown()
 
 
 def create_brain(

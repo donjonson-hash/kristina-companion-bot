@@ -65,6 +65,11 @@ class DeliveryQueue:
         task = self._tails.get(chat_id)
         return task is not None and not task.done()
 
+    async def drain(self, chat_id: int) -> None:
+        """Ждёт, пока уйдут все ответы, уже поставленные в очередь этого чата."""
+        while self.pending(chat_id):
+            await asyncio.wait([self._tails[chat_id]])
+
     def pending_chats(self) -> int:
         return len(self._tails)
 

@@ -72,6 +72,15 @@ class DailyMarks:
                 (key, day, data, now),
             )
 
+    def erase(self, user_id: int, scope_id: str) -> None:
+        """Удаляет отметки одного человека: напоминания о его событиях, сны и настроение его диалога."""
+        events, suffix = f"event:{user_id}:", f":{scope_id}"
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "DELETE FROM daily_marks WHERE substr(key, 1, ?) = ? OR substr(key, ?) = ?",
+                (len(events), events, -len(suffix), suffix),
+            )
+
     def payload(self, key: str, day: str) -> dict[str, Any] | None:
         """Приложенный JSON, если задача выполнялась именно в день day; иначе None."""
         with self._lock, self._connect() as conn:
