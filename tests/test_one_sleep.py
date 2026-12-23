@@ -58,6 +58,8 @@ def test_the_core_puts_her_to_sleep_once_a_night_and_hands_the_report_to_the_bot
             s.clock.advance(hours=4)  # кулдаун после разговора прошёл
             tick = await s.brain.heartbeat_tick(scope_id=SCOPE, commit_proactive_send=True)
             assert tick["effective_decision"]["action"] == "message"
+            # Ядро 1.22: награда возможна только за подтверждённую доставку.
+            await s.brain.confirm_proactive_delivery(SCOPE, reservation_id=tick["reservation_id"], delivery_id="tg:1:1")
             s.clock.advance(minutes=20)
             await s.reply("warmth", 1.0)  # тёплый быстрый ответ на её первое сообщение — награда
             assert s.saved == []  # днём ядро не спит

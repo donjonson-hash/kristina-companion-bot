@@ -170,7 +170,7 @@ def test_silence_and_slots_come_from_the_cloud() -> None:
             assert await silence_reason(brain, SCOPE) in ("", "wants_space", "quiet_hours", "counterparty_quiet_hours")
             # они только что говорили: слот занят кулдауном, тик без отправки
             assert await claim_proactive_slot(brain, SCOPE, silence_hours=0.1, min_silence_hours=3.0) is None
-            assert await brain.claim_proactive_slot(SCOPE) is False
+            assert (await brain.claim_proactive_slot(SCOPE))["claimed"] is False
             report = await brain.run_sleep_consolidation(scope_id=SCOPE)
             assert isinstance(report, dict)
 

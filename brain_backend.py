@@ -195,9 +195,19 @@ class LocalBrain:
         _note_auto_sleep(self.on_auto_sleep, scope_id, tick)
         return tick
 
-    async def claim_proactive_slot(self, scope_id: str, *, intention: str = "event") -> bool:
-        res = await self.engine.claim_proactive_slot(scope_id, intention=intention)
-        return bool(res.get("claimed"))
+    async def claim_proactive_slot(self, scope_id: str, *, intention: str = "event") -> dict[str, Any]:
+        """Слот первого сообщения: claimed, reason и reservation_id для подтверждения доставки."""
+        return await self.engine.claim_proactive_slot(scope_id, intention=intention)
+
+    async def confirm_proactive_delivery(
+        self, scope_id: str, *, reservation_id: str, delivery_id: str
+    ) -> dict[str, Any]:
+        return await self.engine.confirm_proactive_delivery(
+            scope_id, reservation_id=reservation_id, delivery_id=delivery_id
+        )
+
+    async def cancel_proactive_slot(self, scope_id: str, *, reservation_id: str) -> dict[str, Any]:
+        return await self.engine.cancel_proactive_slot(scope_id, reservation_id=reservation_id)
 
     async def run_sleep_consolidation(self, *, scope_id: str) -> dict[str, Any]:
         return await self.engine.run_sleep_consolidation(scope_id=scope_id)
@@ -431,9 +441,19 @@ class CloudBrain:
         _note_auto_sleep(self.on_auto_sleep, scope_id, tick)
         return tick
 
-    async def claim_proactive_slot(self, scope_id: str, *, intention: str = "event") -> bool:
-        res = await self.client.claim_proactive_slot(scope_id, intention=intention)
-        return bool(res.get("claimed"))
+    async def claim_proactive_slot(self, scope_id: str, *, intention: str = "event") -> dict[str, Any]:
+        return await self.client.claim_proactive_slot(scope_id, intention=intention)
+
+    async def confirm_proactive_delivery(
+        self, scope_id: str, *, reservation_id: str, delivery_id: str
+    ) -> dict[str, Any]:
+        # В SDK 0.6.1 этих методов ещё нет.
+        return await self._memory_request(
+            "POST", "proactive/confirm", scope_id, {"reservation_id": reservation_id, "delivery_id": delivery_id}
+        )
+
+    async def cancel_proactive_slot(self, scope_id: str, *, reservation_id: str) -> dict[str, Any]:
+        return await self._memory_request("POST", "proactive/cancel", scope_id, {"reservation_id": reservation_id})
 
     async def run_sleep_consolidation(self, *, scope_id: str) -> dict[str, Any]:
         return await self.client.sleep(scope_id)
