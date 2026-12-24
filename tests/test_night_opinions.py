@@ -22,7 +22,7 @@ from test_companion_appraisal import isolated_bot  # noqa: E402, F401
 
 UID, OTHER = 700_100, 700_101
 HELD = {"id": 1, "topic": "Скука", "thesis": "Скука полезна.", "confidence": 0.7, "would_change": "Пример.",
-        "doubt": "", "grounds": [1]}
+        "weighed": [], "doubts": 0, "grounds": [1]}
 
 
 def update(**changes):
@@ -38,9 +38,16 @@ def night(opinions, *updates, said=frozenset({5})):
 def test_one_night_can_shake_an_opinion_but_not_reverse_it() -> None:
     (shaken,), log = night([HELD], update())
     assert (shaken["thesis"], shaken["confidence"]) == ("Скука полезна.", 0.55)
-    assert shaken["doubt"] and log[0]["stance"] == "weakened"
+    assert shaken["doubts"] == 1 and log[0]["stance"] == "weakened"
     (moved,), log = night([shaken], update(reason="Второй довод."))
-    assert moved["thesis"] == "Скука бесполезна." and not moved["doubt"] and log[0]["stance"] == "changed"
+    assert moved["thesis"] == "Скука бесполезна." and not moved["doubts"] and log[0]["stance"] == "changed"
+    # Все доводы остаются известными: старая история не сойдёт за новую и после перемены.
+    assert moved["weighed"] == ["Помогли часы, а не скука.", "Второй довод."]
+
+
+def test_a_long_reason_is_cut_between_words() -> None:
+    (after,), _ = night([HELD], update(reason="довод " * 100))
+    assert after["weighed"][0].endswith("довод…") and len(after["weighed"][0]) <= no.LIMITS["reason"]
 
 
 def test_the_same_reason_does_not_push_twice() -> None:
@@ -66,7 +73,7 @@ def test_a_bad_update_changes_nothing(bad) -> None:
 
 def test_one_opinion_moves_once_a_night_and_their_number_is_limited() -> None:
     (after,), log = night([HELD], update(), update())
-    assert after["doubt"] and len(log) == 1
+    assert after["doubts"] == 1 and len(log) == 1
     many, _ = night([], *(update(id=None, stance="new", topic=f"Тема {n}", confidence=1) for n in range(20)))
     assert len(many) == no.MAX_OPINIONS and many[0]["confidence"] == no.MAX_NEW_CONFIDENCE
 
@@ -107,6 +114,55 @@ def sleep(bot, model, day=25, uid=UID, hour=3):
     return bot.OPINIONS.get(uid)[0]
 
 
+WEAK = {**update(), "stance": "weakened"}
+
+
+class Restating(Model):
+    """На второй запрос той же ночи отвечает новой формулировкой."""
+
+    def __init__(self, *updates, answer):
+        super().__init__(*updates)
+        self.answer, self.asked = answer, []
+
+    async def complete(self, messages, **options):
+        if "реплики" in messages[-1]["content"]:
+            return await super().complete(messages, **options)
+        self.asked.append(messages[-1]["content"])
+        return self.answer
+
+
+def shaken_bot(bot):
+    bot.HISTORY.append(UID, "user", "Первый довод.")
+    assert sleep(bot, Model(NEW))[0]["confidence"] == 0.7
+    bot.HISTORY.append(UID, "user", "Второй довод.")
+    assert sleep(bot, Model({**WEAK, "reason": "Первое сомнение."}), day=26)[0]["confidence"] == 0.55
+    bot.HISTORY.append(UID, "user", "Третий довод.")
+
+
+def test_an_opinion_she_no_longer_believes_is_restated(bot) -> None:
+    shaken_bot(bot)
+    model = Restating({**WEAK, "reason": "Второе сомнение."},
+                      answer='{"thesis": "Не знаю, полезна ли скука.", "confidence": 0.9, "would_change": "Опыт."}')
+    (after,) = sleep(bot, model, day=27)
+    assert (after["thesis"], after["confidence"], after["doubts"]) == ("Не знаю, полезна ли скука.", 0.7, 0)
+    assert after["weighed"][-2:] == ["Первое сомнение.", "Второе сомнение."]
+    assert len(model.asked) == 1 and "Первое сомнение." in model.asked[0]
+
+
+def test_a_failed_restatement_leaves_the_night_to_be_repeated(bot) -> None:
+    shaken_bot(bot)
+    (after,) = sleep(bot, Restating({**WEAK, "reason": "Второе сомнение."}, answer='{"thesis": ""}'), day=27)
+    assert after["confidence"] == 0.55 and after["doubts"] == 1 and not bot.MARKS.done(f"opinions:companion:{UID}", "2026-12-27")
+
+
+def test_one_doubt_never_restates(bot) -> None:
+    bot.HISTORY.append(UID, "user", "Довод.")
+    sleep(bot, Model({**NEW, "confidence": 0.5}))
+    bot.HISTORY.append(UID, "user", "Сомнение.")
+    model = Restating(WEAK, answer="{}")
+    assert sleep(bot, model, day=26)[0]["confidence"] == 0.35 and not model.asked
+
+
 NEW = {**HELD, "id": None, "about": "topic", "stance": "new", "reason": "Довод.", "new_reason": True}
 
 
@@ -137,7 +193,7 @@ def test_forgetting_returns_the_earlier_opinion_and_rereads_later_talks(bot) -> 
     bot.HISTORY.append(UID, "user", "Первый разговор.")
     first = sleep(bot, Model(NEW))
     second = bot.HISTORY.append(UID, "user", "Второй разговор.")
-    assert sleep(bot, Model({**update(), "reason": "Тайный довод."}), day=26)[0]["doubt"] == "Тайный довод."
+    assert sleep(bot, Model({**update(), "reason": "Тайный довод."}), day=26)[0]["weighed"][-1] == "Тайный довод."
     bot.HISTORY.append(UID, "user", "Третий разговор.")
     sleep(bot, Model(), day=27)
     bot.OPINIONS.forget_from(UID, second)
