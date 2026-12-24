@@ -452,11 +452,15 @@ async def _reflect_once_tonight(user_id: int, scope_id: str) -> None:
     silence = HISTORY.hours_since_last_user_message(user_id)
     if not night_opinions.is_night(home.hour) or silence is None or silence < 1 or MARKS.done(key, night):
         return
-    _, after = OPINIONS.get(user_id)
-    # В первую ночь читаем только конец истории, а не всю переписку.
-    limit = night_opinions.MAX_MESSAGES if after is not None else -1
-    messages = HISTORY.since(user_id, after or 0, limit=limit)[-night_opinions.MAX_MESSAGES:]
-    changes = await night_opinions.reflect(OPINIONS, OPINION_LLM, user_id, messages)
+    try:
+        _, after = OPINIONS.get(user_id)
+        # В первую ночь читаем только конец истории, а не всю переписку.
+        limit = night_opinions.MAX_MESSAGES if after is not None else -1
+        messages = HISTORY.since(user_id, after or 0, limit=limit)[-night_opinions.MAX_MESSAGES:]
+        changes = await night_opinions.reflect(OPINIONS, OPINION_LLM, user_id, messages)
+    except (sqlite3.Error, ValueError, KeyError):
+        logger.exception("Night reflection failed for user %s", user_id)
+        return
     if changes is not None:
         MARKS.mark(key, night)
         logger.info("Night reflection for user %s: %d change(s)", user_id, len(changes))
@@ -1154,6 +1158,9 @@ async def post_shutdown(application: Application) -> None:
     if BRAIN is not None:
         await BRAIN.shutdown()
         logger.info("Brain (%s) shut down cleanly", BRAIN.kind)
+    if OPINION_LLM is not None:
+        with contextlib.suppress(Exception):
+            await OPINION_LLM.aclose()
 
 
 async def generate_reply(

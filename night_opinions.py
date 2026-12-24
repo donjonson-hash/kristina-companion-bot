@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -37,6 +38,7 @@ CHARS_PER_MESSAGE = 600
 MAX_STEP = 0.15  # больше этого уверенность за одну ночь не меняется
 MAX_NEW_CONFIDENCE = 0.7
 RESTATE_BELOW = 0.5
+NIGHT_SECONDS = 45.0  # вся ночь одного человека; команда удаления данных ждёт не дольше 60
 MAX_WEIGHED = 12  # столько последних доводов помнит одно мнение, чтобы узнавать повторы
 STANCES = ("new", "strengthened", "weakened", "changed")
 LIMITS = {"topic": 80, "thesis": 300, "would_change": 200, "reason": 300}
@@ -52,7 +54,8 @@ SYSTEM_PROMPT = (
     "флирт, быт и планы. Никогда не записывай суждений о самом собеседнике и его близких, а также мнений о "
     "здоровье, политике, религии и интимной жизни.\n"
     "Верни СТРОГО один JSON-объект: {\"updates\": [...]}. Пустой список, если ничего не изменилось. Каждая запись:\n"
-    "- id — номер прежнего мнения или null для нового;\n"
+    "- id — номер прежнего мнения, если вопрос тот же, пусть и другими словами; null только для вопроса, "
+    "о котором мнения ещё нет;\n"
     "- about — topic, person (о человеке) или private (здоровье, политика, религия, интимное);\n"
     "- stance — new, strengthened, weakened или changed;\n"
     "- reason — какой довод это сделал и что ты о нём думаешь, одна фраза;\n"
@@ -117,7 +120,10 @@ def apply_updates(
         raise ValueError("updates must be a list")
     log: list[dict[str, Any]] = []
     touched: set[int] = set()
-    for item in updates:
+    used: set[int] = set()
+    # Сначала перемены в прежних мнениях: новое не может опираться на те же реплики, иначе
+    # перевёрнутое мнение вернулось бы той же ночью под другим названием темы.
+    for item in sorted(updates, key=lambda u: isinstance(u, Mapping) and u.get("stance") == "new"):
         if not isinstance(item, Mapping) or item.get("about") != "topic" or item.get("stance") not in STANCES:
             continue
         stance, confidence = item["stance"], _number(item.get("confidence"))
@@ -130,10 +136,14 @@ def apply_updates(
             continue
         if stance == "new":
             known = {str(o["topic"]).casefold() for o in state.values()}
-            if (not text["topic"] or not text["thesis"] or text["topic"].casefold() in known
-                    or len(state) >= MAX_OPINIONS):
+            if not text["topic"] or not text["thesis"] or text["topic"].casefold() in known or used & set(grounds):
                 continue
             key = max(state, default=0) + 1
+            if len(state) >= MAX_OPINIONS:
+                idle = [o for o in state.values() if o["id"] not in touched]
+                if not idle:
+                    continue
+                del state[min(idle, key=lambda o: max(o["grounds"]))["id"]]
             state[key] = {"id": key, "topic": text["topic"], "thesis": text["thesis"],
                           "confidence": round(min(confidence, MAX_NEW_CONFIDENCE), 2),
                           "would_change": text["would_change"], "weighed": [text["reason"]], "doubts": 0,
@@ -153,6 +163,7 @@ def apply_updates(
                 stance = "weakened"
                 held.update(confidence=min(held["confidence"], _step(held["confidence"], confidence)),
                             doubts=held["doubts"] + 1)
+            used.update(grounds)
             held.update(grounds=grounds, weighed=[*held["weighed"], text["reason"]][-MAX_WEIGHED:])
         touched.add(key)
         log.append({"id": key, "stance": stance, "reason": text["reason"], "grounds": grounds})
@@ -256,7 +267,7 @@ async def _restate(llm: Any, opinions: list[dict[str, Any]], changes: list[dict[
         raw = extract_json_object(await llm.complete(
             [{"role": "system", "content": RESTATE_PROMPT},
              {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
-            temperature=0.3, max_tokens=4000, timeout=90.0, json_mode=True,
+            temperature=0.3, max_tokens=4000, timeout=NIGHT_SECONDS, json_mode=True,
         ))
         thesis, confidence = _clip(raw.get("thesis"), LIMITS["thesis"]), _number(raw.get("confidence"))
         if not thesis or confidence is None:
@@ -269,18 +280,22 @@ async def _restate(llm: Any, opinions: list[dict[str, Any]], changes: list[dict[
 async def reflect(
     store: OpinionStore, llm: Any, user_id: int, messages: Sequence[tuple[int, str, str, str]],
 ) -> list[dict[str, Any]] | None:
-    """Одна ночь: один вызов модели и ещё один на каждое мнение, которое пора сформулировать заново. None — ночь не состоялась, мнения прежние и попытку можно повторить."""
+    """Одна ночь: один вызов модели и ещё один на каждое мнение, которое пора сформулировать заново.
+
+    None — ночь не состоялась: мнения прежние, попытку можно повторить.
+    """
     opinions, after = store.get(user_id)
     fresh = [m for m in messages if after is None or m[0] > after]
     said = {mid for mid, role, _, _ in fresh if role == "user"}
     if not said:
         return []
     try:
-        raw = await llm.complete(
-            night_messages(opinions, fresh), temperature=0.3, max_tokens=4000, timeout=90.0, json_mode=True,
-        )
-        updated, changes = apply_updates(opinions, extract_json_object(raw), said)
-        await _restate(llm, updated, changes)
+        async with asyncio.timeout(NIGHT_SECONDS):
+            raw = await llm.complete(
+                night_messages(opinions, fresh), temperature=0.3, max_tokens=4000, timeout=NIGHT_SECONDS, json_mode=True,
+            )
+            updated, changes = apply_updates(opinions, extract_json_object(raw), said)
+            await _restate(llm, updated, changes)
     except Exception as exc:  # noqa: BLE001 — сбой модели не должен ломать бота; текст ошибки может содержать реплики
         logger.warning("Night reflection skipped for user %s (%s)", user_id, type(exc).__name__)
         return None

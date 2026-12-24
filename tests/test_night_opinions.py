@@ -74,8 +74,26 @@ def test_a_bad_update_changes_nothing(bad) -> None:
 def test_one_opinion_moves_once_a_night_and_their_number_is_limited() -> None:
     (after,), log = night([HELD], update(), update())
     assert after["doubts"] == 1 and len(log) == 1
-    many, _ = night([], *(update(id=None, stance="new", topic=f"Тема {n}", confidence=1) for n in range(20)))
+    many, _ = night([], *(update(id=None, stance="new", topic=f"Тема {n}", confidence=1, grounds=[n])
+                          for n in range(20)), said=set(range(20)))
     assert len(many) == no.MAX_OPINIONS and many[0]["confidence"] == no.MAX_NEW_CONFIDENCE
+
+
+def test_a_full_memory_retires_the_opinion_touched_longest_ago() -> None:
+    held = [{**HELD, "id": n, "topic": f"Тема {n}", "grounds": [100 - n]} for n in range(1, no.MAX_OPINIONS + 1)]
+    after, log = night(held, update(id=no.MAX_OPINIONS, grounds=[200]),
+                       update(id=None, stance="new", topic="Новая", grounds=[201]), said={200, 201})
+    ids = [o["id"] for o in after]
+    # У последнего мнения были самые старые реплики, но этой ночью его затронули.
+    assert len(ids) == no.MAX_OPINIONS and no.MAX_OPINIONS in ids and no.MAX_OPINIONS - 1 not in ids
+    assert log[-1]["stance"] == "new"
+
+
+def test_a_reworded_topic_does_not_bypass_the_one_night_limit() -> None:
+    twin = update(id=None, stance="new", topic="Польза скуки")
+    for updates in ((update(), twin), (twin, update())):
+        (after,), log = night([HELD], *updates)
+        assert after["topic"] == "Скука" and [c["stance"] for c in log] == ["weakened"]
 
 
 def test_setting_and_block() -> None:
@@ -222,3 +240,27 @@ def test_switched_off_leaves_the_database_and_the_prompt_alone(isolated_bot, tmp
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
     assert "opinion_nights" not in tables
     bot.OPINIONS.clear(UID)
+
+
+def test_the_whole_night_is_shorter_than_the_wait_for_erasure(bot, monkeypatch) -> None:
+    assert no.NIGHT_SECONDS < bot.ERASE_WAIT_SECONDS
+    monkeypatch.setattr(no, "NIGHT_SECONDS", 0.05)
+    bot.HISTORY.append(UID, "user", "Скука.")
+
+    class Hanging:
+        async def complete(self, *_, **__):
+            await asyncio.sleep(5)
+
+    assert sleep(bot, Hanging()) == [] and not bot.MARKS.done(f"opinions:companion:{UID}", "2026-12-25")
+
+
+def test_a_storage_error_does_not_stop_the_rest_of_the_pass(bot, monkeypatch) -> None:
+    bot.HISTORY.append(UID, "user", "Скука.")
+    bot.OPINION_LLM = Model(NEW)
+
+    def locked(*_, **__):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(bot.OPINIONS, "save", locked)
+    asyncio.run(bot._reflect_once_tonight(UID, f"companion:{UID}"))
+    assert not bot.MARKS.done(f"opinions:companion:{UID}", "2026-12-25")
