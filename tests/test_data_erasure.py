@@ -24,6 +24,7 @@ import data_erasure  # noqa: E402
 from brain_backend import LocalBrain  # noqa: E402
 from data_erasure import NO, YES, UserGates  # noqa: E402
 from long_memory import LongMemory  # noqa: E402
+from night_opinions import OpinionStore  # noqa: E402
 from test_cloud_brain import cloud_brain  # noqa: E402
 from test_companion_appraisal import isolated_bot  # noqa: E402, F401
 
@@ -96,6 +97,8 @@ async def live(bot, uid: int) -> None:
         conn.execute("INSERT INTO reply_experiences (user_id, origin, topic, heard, felt, intensity, own_action, "
                      "intention_id) VALUES (?, 1, ?, ?, ?, 0.9, '', '')", (uid, SECRET, SECRET, SECRET))
     bot.MEMORY.save(uid, LongMemory(facts=(SECRET,), summary=SECRET))
+    bot.OPINIONS = OpinionStore(bot.HISTORY.db_path, enabled=True)
+    assert bot.OPINIONS.save(uid, bot.HISTORY.latest_id(uid), [{"thesis": SECRET}], [], after=None)
     bot.SOURCES.record(uid, "promo")
     bot.DREAM_STORE.record_delivery(uid, "auto_pro", SECRET)
     bot.MARKS.mark(bot._event_key(uid, bot.date(2026, 12, 1), SECRET), "2026-12-01")
