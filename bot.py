@@ -18,6 +18,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from collections.abc import Mapping
 from typing import Any
+from zoneinfo import ZoneInfo
 from contextlib import AbstractContextManager
 
 import httpx
@@ -116,6 +117,10 @@ ADAPTIVE_LEARNING = os.getenv("COMPANION_ADAPTIVE_LEARNING", "0").strip().lower(
 MEMORY_NEURONS = os.getenv("COMPANION_MEMORY_NEURONS", "1").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_ROUTING = os.getenv("COMPANION_MEMORY_ROUTING", "1").strip().lower() in ("1", "true", "yes", "on")
 OPENING_RECALL = MEMORY_NEURONS and os.getenv("COMPANION_OPENING_RECALL", "0").strip() == "1"
+# Ночью Кристина сама решает, меняют ли разговоры её мнения (night_opinions.py).
+# Пусто — выключено; номера Telegram через запятую — только для них; all — для всех.
+NIGHT_OPINIONS = os.getenv("COMPANION_NIGHT_OPINIONS", "")
+OPINION_LLM_MODEL = os.getenv("COMPANION_OPINION_LLM_MODEL", "") or LLM_MODEL
 SCENE_CLOCK = os.getenv("COMPANION_SCENE_CLOCK", "1").strip().lower() in ("1", "true", "yes", "on")
 CHAT_HISTORY_DB = os.getenv("COMPANION_HISTORY_DB", str(DATA_DIR / "companion_history.db"))
 DREAM_DIARY_DB = os.getenv("COMPANION_DREAMS_DB", str(DATA_DIR / "companion_dreams.db"))
@@ -158,6 +163,7 @@ from stars_billing import (
     create_service_from_env,
     register_ptb_handlers,
 )
+import night_opinions
 from start_sources import SourceLog, format_report
 
 STORE = EntitlementStore()
@@ -172,6 +178,7 @@ PROACTIVE_TASK: asyncio.Task[None] | None = None
 DELIVERY = DeliveryQueue()
 BIOGRAPHY = load_biography(BIOGRAPHY_PATH)
 PEOPLE, PEOPLE_NAMES = load_people(PEOPLE_PATH)
+OPINION_LLM: Any = None
 APPRAISAL_LLM: Any = None  # провайдер модели оценки; им же обновляется память о собеседнике
 USER_GATES = UserGates()
 # Сколько команда удаления ждёт ответ в пути и фоновый проход, прежде чем попросить повторить.
@@ -322,6 +329,7 @@ class PersistentChatHistory:
 
 HISTORY = PersistentChatHistory(CHAT_HISTORY_DB)
 MEMORY = LongMemoryStore(CHAT_HISTORY_DB)
+OPINIONS = night_opinions.OpinionStore(CHAT_HISTORY_DB, enabled=bool(NIGHT_OPINIONS.strip()))
 # Что уже сделано за сутки (текст Кристины, ночная консолидация) — переживает перезапуск.
 MARKS = DailyMarks(CHAT_HISTORY_DB)
 SOURCES = SourceLog(CHAT_HISTORY_DB)
@@ -422,7 +430,36 @@ async def _persona_prompt(user_id: int, today: date | None = None, *, memory: Lo
     life = await _kristina_life()
     stored = memory if memory is not None else MEMORY.get(user_id)
     live = HISTORY.scene_snapshot(user_id, stored)
-    return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(live, today)
+    return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(live, today) + _opinions_block(user_id)
+
+
+def _opinions_block(user_id: int) -> str:
+    if not night_opinions.enabled_for(NIGHT_OPINIONS, user_id):
+        return ""
+    try:
+        return night_opinions.opinions_block(OPINIONS.get(user_id)[0])
+    except (sqlite3.Error, ValueError, KeyError):
+        logger.exception("Reading opinions failed")
+        return ""
+
+
+async def _reflect_once_tonight(user_id: int, scope_id: str) -> None:
+    """Не чаще раза за ночь Кристины и только когда разговор затих. При сбое — повтор на следующем проходе."""
+    if BRAIN is None or OPINION_LLM is None or not night_opinions.enabled_for(NIGHT_OPINIONS, user_id):
+        return
+    home = BRAIN.now().astimezone(ZoneInfo(BRAIN.profile.timezone))
+    key, night = f"opinions:{scope_id}", home.date().isoformat()
+    silence = HISTORY.hours_since_last_user_message(user_id)
+    if not night_opinions.is_night(home.hour) or silence is None or silence < 1 or MARKS.done(key, night):
+        return
+    _, after = OPINIONS.get(user_id)
+    # В первую ночь читаем только конец истории, а не всю переписку.
+    limit = night_opinions.MAX_MESSAGES if after is not None else -1
+    messages = HISTORY.since(user_id, after or 0, limit=limit)[-night_opinions.MAX_MESSAGES:]
+    changes = await night_opinions.reflect(OPINIONS, OPINION_LLM, user_id, messages)
+    if changes is not None:
+        MARKS.mark(key, night)
+        logger.info("Night reflection for user %s: %d change(s)", user_id, len(changes))
 
 
 def _todays_sleep_report(scope_id: str) -> dict[str, Any] | None:
@@ -976,6 +1013,7 @@ async def _proactive_pass(application: Application, user_id: int) -> None:
     try:
         await _consolidate_once_today(scope_id)
         await _feel_draft_day_once(scope_id)
+        await _reflect_once_tonight(user_id, scope_id)
         # Кристина обдумывает тему, которая зацепила её в прошлом разговоре.
         await think_over_intention(
             BRAIN, scope_id, _call_llm, BIOGRAPHY, recent,
@@ -1066,7 +1104,7 @@ def _learning_line(tick: Mapping[str, Any]) -> str:
 
 
 async def post_init(application: Application) -> None:
-    global BRAIN, PROACTIVE_TASK, APPRAISAL_LLM
+    global BRAIN, PROACTIVE_TASK, APPRAISAL_LLM, OPINION_LLM
     appraisal_provider = (
         HTTPXChatCompletionsProvider(
             api_key=LLM_API_KEY,
@@ -1077,6 +1115,10 @@ async def post_init(application: Application) -> None:
         else None
     )
     APPRAISAL_LLM = appraisal_provider
+    if LLM_API_KEY and NIGHT_OPINIONS.strip():
+        OPINION_LLM = HTTPXChatCompletionsProvider(
+            api_key=LLM_API_KEY, base_url=_derive_base_url(LLM_API_URL), model=OPINION_LLM_MODEL,
+        )
     # Тот же один LLM-вызов оценки, но с состоянием Кристины и чувствами собеседника
     # (CompanionAppraiser): во встроенном движке он подменяет штатный, в облачном режиме бот
     # вызывает его сам и отправляет оценку в облако.
@@ -1376,6 +1418,7 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lang = detect_user_lang(user.language_code)
         HISTORY.clear(user.id)
         MEMORY.clear(user.id)
+        OPINIONS.clear(user.id)
         if BRAIN is not None:
             try:
                 await BRAIN.clear_expectations(f"companion:{hash_telegram_user(user.id)}")
@@ -1407,6 +1450,7 @@ async def _erase_user(user_id: int, chat_id: int) -> None:
             if BRAIN.kind != "local":
                 await erase_unused_local_state(BRAIN_STATE_DB, scope_id)
             MEMORY.clear(user_id)  # заодно отменяет начатую свёртку памяти
+            OPINIONS.clear(user_id)
             HISTORY.erase(user_id)
             MARKS.erase(user_id, scope_id)
             SOURCES.erase(user_id)

@@ -26,7 +26,7 @@ TEXTS = {
     "ru": {
         "ask": (
             "Удалить всё, что я о тебе храню?\n\n"
-            "Исчезнет насовсем: переписка, моя память о тебе, мои чувства и планы, связанные с тобой, "
+            "Исчезнет насовсем: переписка, моя память о тебе, мнения из наших разговоров, мои чувства и планы, связанные с тобой, "
             "сны, которые я рассказывала, настройка голоса, подтверждение возраста и метка ссылки, "
             "по которой ты здесь.\n\n"
             "Останется: сведения об оплатах и подписке, обращения в поддержку по платежам и счётчики "
@@ -44,7 +44,7 @@ TEXTS = {
     "en": {
         "ask": (
             "Delete everything I keep about you?\n\n"
-            "Gone for good: our conversation, my memory of you, my feelings and plans connected with you, "
+            "Gone for good: our conversation, my memory of you, opinions I formed in our talks, my feelings and plans connected with you, "
             "the dreams I told you, your voice setting, your age confirmation and the label of the link "
             "that brought you here.\n\n"
             "What stays: payment and subscription records, payment support requests and used-quota counters. "
