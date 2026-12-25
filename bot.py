@@ -149,6 +149,8 @@ LIFE_AUTOUPDATE = os.getenv("KRISTINA_LIFE_AUTOUPDATE", "1") == "1"
 MEMORY_REFRESH_EVERY = int(os.getenv("MEMORY_REFRESH_EVERY", "20"))
 # Память отдельными записями с датой, источником и статусом (memory_records.py).
 MEMORY_RETRY_SECONDS = 300
+# Записи памяти: на больших пакетах модель пропускает большую часть сказанного, поэтому читаем понемногу.
+MEMORY_RECORD_BATCH, MEMORY_RECORD_BATCHES = 20, 5
 MEMORY_RECORDS = os.getenv("COMPANION_MEMORY_RECORDS", "0").strip() == "1"
 # Если в реплике прозвучала дата, память обновляется сразу, но не чаще раза в столько минут.
 MEMORY_DATE_REFRESH_MINUTES = int(os.getenv("MEMORY_DATE_REFRESH_MINUTES", "15"))
@@ -680,10 +682,18 @@ async def _refresh_long_memory(user_id: int, mentioned_date: bool = False) -> No
     _MEMORY_BUSY.add(user_id)
     try:
         # После сбоя: пауза и пакет поменьше, чтобы не платить за тот же запрос на каждой реплике.
-        if await MEMORY.refresh(APPRAISAL_LLM, user_id, pending[:max(10, 80 >> failures)]) or not MEMORY_RECORDS:
+        if not MEMORY_RECORDS:
+            await MEMORY.refresh(APPRAISAL_LLM, user_id, pending[:80])
+            return
+        for _ in range(MEMORY_RECORD_BATCHES):
+            if not await MEMORY.refresh(APPRAISAL_LLM, user_id, pending[:max(10, MEMORY_RECORD_BATCH >> failures)]):
+                _MEMORY_FAILED[user_id] = (failures + 1, time.monotonic())
+                return
             _MEMORY_FAILED.pop(user_id, None)
-        else:
-            _MEMORY_FAILED[user_id] = (failures + 1, time.monotonic())
+            failures = 0
+            pending = HISTORY.since(user_id, MEMORY.get(user_id).covered_message_id)
+            if not pending or (len(pending) < MEMORY_REFRESH_EVERY and not urgent):
+                return
     finally:
         _MEMORY_BUSY.discard(user_id)
 
