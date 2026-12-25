@@ -284,3 +284,19 @@ def test_refined_record_keeps_its_history(store):
     refresh(store, {"new": [new("r1", "Живёт в Казани у реки", kind="home")]}, talk("c", start=3))
     old, current = store.records(1)
     assert old.replaced_by == current.id and store.stale_note(1).endswith("Живёт в Казани у реки")
+
+
+def test_lost_negation_is_a_change(store):
+    refresh(store, {"new": [new("r1", "Не курит", kind="health")]}, talk("a"))
+    refresh(store, {"new": [], "old": {"m1": "outdated r1: снова курит"}}, talk("b", start=2))
+    assert store.records(1)[0].status == "outdated"
+    refresh(store, {"new": [new("r1", "Не пьёт кофе", kind="health")]}, talk("c", start=3))
+    known = store.records(1)[-1]
+    refresh(store, {"new": [], "old": {f"m{known.id}": "outdated r1: пьёт кофе"}}, talk("d", start=4))
+    assert [r.text for r in store.records(1) if r.status == "active"] == ["снова курит", "пьёт кофе"]
+
+
+def test_state_that_already_holds_began_in_the_past(store):
+    refresh(store, {"new": [new("r1", "Не курит", when="с 8 октября", tense="now"),
+                            new("r1", "Работает старшей", when="с 8 января", tense="future")]}, talk("a"))
+    assert [r.due for r in store.records(1)] == ["2026-10-08", "2027-01-08"]

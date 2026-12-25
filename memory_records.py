@@ -167,7 +167,9 @@ def _covers(new: str, old: str) -> bool:
 
 def _same_state(old: str, new: str) -> bool:
     a, b = set(_words(old)), set(_words(new))
-    return b <= a or a <= b and not (b - a) & _NEGATIONS and not any(w.isdigit() for w in b - a)
+    if (a ^ b) & _NEGATIONS:
+        return False
+    return b <= a or a <= b and not any(w.isdigit() for w in b - a)
 
 
 def _related(old: str, new: str) -> bool:
@@ -547,7 +549,9 @@ def _parse(item: object, messages: Sequence[Sequence[Any]]) -> Record | None:
     if not phrase:
         named = {m[0] for m in _NAMED.finditer(" ".join(text.casefold().replace("ё", "е").split()))}
         phrase = named.pop() if len(named) == 1 else ""
-    due = resolve_when(phrase, said, past=item.get("tense") == "past") if phrase else None
+    # «Не курит с 8 октября»: состояние уже длится, значит, начало позади.
+    since = item.get("tense") != "future" and re.match(r"со?\s", phrase.casefold())
+    due = resolve_when(phrase, said, past=bool(since) or item.get("tense") == "past") if phrase else None
     if due:  # День уже посчитан: «завтра» в тексте через неделю обманет.
         text = _RELATIVE.sub("", text).strip() or text
         text = text[:1].upper() + text[1:]
