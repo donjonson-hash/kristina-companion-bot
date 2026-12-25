@@ -301,7 +301,7 @@ class CloudBrain:
             optional = (
                 "scene_clock", "memory_neurons", "memory_routing", "memory_coordinator",
                 "memory_reappraisal", "memory_reflection", "memory_revisit", "memory_desire",
-                "memory_priority", "memory_criteria", "memory_pause", "memory_timing",
+                "memory_priority", "memory_criteria", "memory_pause", "memory_timing", "memory_habit",
             )
             if not exc.detail.startswith("Unknown character fields:") or not any(
                 repr(field) in exc.detail for field in optional
@@ -331,6 +331,8 @@ class CloudBrain:
                 sheet.pop("memory_pause", None)
             if "memory_pause" not in sheet:
                 sheet.pop("memory_timing", None)
+            if "memory_timing" not in sheet:
+                sheet.pop("memory_habit", None)
             if not sheet["governor_in_decisions"] and not sheet["governor_axes"]:
                 for field in ("governor_in_decisions", "governor_axes"):
                     if repr(field) in exc.detail:
