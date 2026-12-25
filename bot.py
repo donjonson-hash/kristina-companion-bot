@@ -116,6 +116,7 @@ BRAIN_STATE_DB = os.getenv("COMPANION_BRAIN_DB", str(DATA_DIR / "companion_brain
 ADAPTIVE_LEARNING = os.getenv("COMPANION_ADAPTIVE_LEARNING", "0").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_NEURONS = os.getenv("COMPANION_MEMORY_NEURONS", "1").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_ROUTING = os.getenv("COMPANION_MEMORY_ROUTING", "1").strip().lower() in ("1", "true", "yes", "on")
+MEMORY_COORDINATOR = os.getenv("COMPANION_MEMORY_COORDINATOR", "0").strip() == "1"
 OPENING_RECALL = MEMORY_NEURONS and os.getenv("COMPANION_OPENING_RECALL", "0").strip() == "1"
 # Ночью Кристина сама решает, меняют ли разговоры её мнения (night_opinions.py).
 # Пусто — выключено; номера Telegram через запятую — только для них; all — для всех.
@@ -191,7 +192,10 @@ class PersistentChatHistory:
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
         self.experience = ExperienceLog(db_path)
-        self.neurons = MemoryBridge(db_path, opening_recall=OPENING_RECALL)
+        self.neurons = MemoryBridge(
+            db_path, opening_recall=OPENING_RECALL,
+            coordinated=MEMORY_COORDINATOR and MEMORY_NEURONS and MEMORY_ROUTING,
+        )
         self._lock = threading.Lock()
         with self._lock, self._connect() as conn:
             conn.executescript(
@@ -357,6 +361,7 @@ def _build_companion_profile() -> PersonaProfile:
             adaptive_learning=ADAPTIVE_LEARNING,
             memory_neurons=MEMORY_NEURONS,
             memory_routing=MEMORY_NEURONS and MEMORY_ROUTING,
+            memory_coordinator=MEMORY_COORDINATOR and MEMORY_NEURONS and MEMORY_ROUTING,
             scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
         )
     return PersonaProfile(
@@ -368,6 +373,7 @@ def _build_companion_profile() -> PersonaProfile:
         adaptive_learning=ADAPTIVE_LEARNING,
         memory_neurons=MEMORY_NEURONS,
         memory_routing=MEMORY_NEURONS and MEMORY_ROUTING,
+        memory_coordinator=MEMORY_COORDINATOR and MEMORY_NEURONS and MEMORY_ROUTING,
         scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
     )
 
@@ -572,6 +578,11 @@ async def _memory_context(
     if not MEMORY_NEURONS or BRAIN is None:
         return {}
     scope = f"companion:{hash_telegram_user(user_id)}"
+    audit: dict[str, Any] | None = None
+    if MEMORY_COORDINATOR and getattr(getattr(BRAIN, "profile", None), "memory_coordinator", False):
+        audit = {"status": "not_applied"}
+        if tick is not None:
+            tick["memory_trace"] = audit
     try:
         scene = HISTORY.scene_snapshot(user_id, MEMORY.get(user_id)).continuity
         previous = (tick or {}).get("memory")
@@ -598,20 +609,31 @@ async def _memory_context(
                 previous = None  # Поиск по последним словам после разрешения отправки, без второго тика.
         data = await HISTORY.neurons.context(
             BRAIN, scope, user_id, scene, labels=labels, memory=previous, exclude=exclude, question=question,
+            audit=audit, before=incoming[0] if incoming else None, window=HISTORY_MAX_TURNS,
         )
-        if incoming and getattr(BRAIN.profile, "memory_routing", False) and previous and not data:
+        if audit is None and incoming and getattr(BRAIN.profile, "memory_routing", False) and previous and not data:
             data.update(HISTORY.neurons.routed_quote(
                 user_id, scope, previous, question, incoming[0], HISTORY_MAX_TURNS,
             ))
         if HISTORY.neurons.opening_recall and incoming is not None and not data:
             try:
                 data.update(HISTORY.neurons.opening(user_id, question, incoming[0], HISTORY_MAX_TURNS))
+                if audit is not None and data:
+                    audit["status"] = "opening"
             except sqlite3.Error as exc:
                 logger.warning("Opening recall unavailable (%s)", type(exc).__name__)
         return data
     except Exception:
+        if audit is not None:
+            audit["status"] = "error"
         logger.exception("Memory unavailable, keeping local continuity")
         return {}
+    finally:
+        if audit is not None:
+            # Keep exact identifiers only on the caller's turn, never in the log or prompt.
+            logger.info("Recall revision=%s index=%s working=%s focus=%s resolution=%s",
+                        audit.get("revision"), audit.get("candidates"), audit.get("working"),
+                        audit.get("focus"), audit["status"])
 
 
 async def _dream_delivered(user_id: int, message_id: int, text: str, automatic: bool) -> None:
@@ -1135,6 +1157,7 @@ async def post_init(application: Application) -> None:
     # Сон, который ядро провело само (самообучение), идёт в дневник снов вместо второго сна.
     brain.on_auto_sleep = _save_sleep_report
     await brain.start()
+    HISTORY.neurons.coordinated = bool(getattr(brain.profile, "memory_coordinator", False))
     BRAIN = brain
     try:
         await ensure_seed_draft(BRAIN)

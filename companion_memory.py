@@ -74,6 +74,44 @@ def cues(scope: str, text: str) -> list[str]:
     return list(labels)[:16]
 
 
+_REMIND = re.compile(r"напомни[ \t]+[^.?!\r\n]{1,200}[.!]?", re.I)
+_REQUEST_WORDS = {"напомни", "какой", "какая", "каким", "какое", "какие", "какую", "please", "what", "which"}
+_BOUNDARY = re.compile(r"[.!?\n]")
+
+
+def _anchors(scope: str, text: str, keys: set[str]) -> list[tuple[int, int]]:
+    """Count independent words, never both a word and its stem as two grounds."""
+    found = []
+    remaining = keys.copy()
+    for word in _WORD.finditer(text):
+        if word[0].casefold() in _REQUEST_WORDS:
+            continue
+        hits = remaining.intersection(cues(scope, word[0]))
+        if hits:
+            found.append(word.span())
+            remaining.difference_update(hits)
+            if not remaining:
+                break
+    return found
+
+
+def _quote_spans(text: str, anchors: list[tuple[int, int]]) -> list[list[int]]:
+    """Zero-based, half-open character ranges. Never join separated words into a single quote."""
+    if len(text) <= 240 or not anchors:
+        return [[0, min(240, len(text))]]
+    left, right = anchors[0][0], anchors[min(1, len(anchors) - 1)][1]
+    start = max((m.end() for m in _BOUNDARY.finditer(text, 0, left)), default=0)
+    end = _BOUNDARY.search(text, right)
+    stop = end.end() if end else len(text)
+    if stop - start <= 240:
+        return [[start, stop]]
+    # A long sentence can introduce the subject up front and give the answer at the end.
+    start = max(start, left - 32)
+    if stop - start <= 240:
+        return [[start, stop]]
+    return [[start, start + 120], [stop - 120, stop]]
+
+
 def _home_now(brain: Brain) -> datetime:
     return brain.now().astimezone(ZoneInfo(brain.profile.timezone))
 
@@ -113,7 +151,8 @@ def _people(scope: str, scene: SceneContinuity) -> list[dict[str, str]]:
 class MemoryBridge:
     """Ссылки на фрагменты журнала. Нет второго архива текстов и произвольных SQL из Core."""
 
-    def __init__(self, path: str, *, opening_recall: bool = False) -> None:
+    def __init__(self, path: str, *, opening_recall: bool = False, coordinated: bool = False) -> None:
+        self.coordinated = coordinated
         self.path = path
         self.opening_recall = opening_recall
         with managed_connection(path) as db:
@@ -219,56 +258,118 @@ class MemoryBridge:
             # A transient loss of the index must not retry a send or disable established scene handling.
             logger.warning("Memory source unavailable (%s)", type(exc).__name__)
 
-    def routed_quote(self, uid: int, scope: str, memory: dict, question: str, before: int, window: int) -> dict:
-        """One exact out-of-window fragment for a direct question. Never part of the system prompt."""
-        if not question.endswith("?") or window < 0 or memory["attention"].get("ambiguous"):
+    def routed_quote(
+        self, uid: int, scope: str, memory: dict, question: str, before: int, window: int,
+        *, trace: dict | None = None,
+    ) -> dict[str, str]:
+        """Resolve an out-of-window source. Keep text and diagnostics in separate channels."""
+        audit = trace if trace is not None else {}
+        audit.clear()
+        rejected: dict[str, int] = {}
+        audit.update(status="no_match", rejected=rejected)
+
+        def reject(reason: str) -> None:
+            rejected[reason] = rejected.get(reason, 0) + 1
+            audit.setdefault("first_rejection", reason)
+            audit["status"] = audit["first_rejection"]
+
+        imperative = self.coordinated and bool(_REMIND.fullmatch(question))
+        if window < 0 or not (question.endswith("?") or imperative):
+            audit["status"] = "not_requested"
+            return {}
+        if memory["attention"].get("ambiguous"):
+            audit["status"] = "ambiguous"
             return {}
         first = bool(re.search(r"\b(?:перв\w*|first)\b", question, re.I))
+        query = set(cues(scope, question))
+        result = {}
         with managed_connection(self.path) as db:
-            for trace in memory["working"]:
-                origin = trace.get("origin", {})
+            for item in memory["working"]:
+                if item.get("reason") != "direct" or item.get("zone") != "association":
+                    reject("not_direct")
+                    continue
+                origin = item.get("origin", {})
                 channel, kind = origin.get("channel"), origin.get("kind")
                 own = channel == "reply"
-                if (trace.get("reason") != "direct" or trace.get("zone") != "association"
-                        or channel not in ("reply", "observation")
+                source_id = origin.get("source_id")
+                if (channel not in ("reply", "observation")
                         or kind not in (("statement", "fiction") if own else ("reported",))
                         or origin.get("author_id") != ("kristina_affection" if own else "peer")
                         or origin.get("observer_id") != "kristina_affection"
-                        or trace.get("source_id") != origin.get("source_id")
-                        or trace.get("event_id") != origin.get("event_id")
-                        or trace.get("channel") != channel or trace.get("source") != kind):
+                        or not isinstance(source_id, str) or item.get("source_id") != source_id
+                        or not isinstance(origin.get("event_id"), str) or item.get("event_id") != origin["event_id"]
+                        or item.get("channel") != channel or item.get("source") != kind):
+                    reject("invalid_origin")
                     continue
-                matches = set(trace.get("matched", []))
+                matches = set(item.get("matched", []))
                 if first and f"@first.{channel}" not in matches:
                     if not (own and "@first" in matches and _OPENING_QUESTION.fullmatch(question)):
+                        reject("not_first")
                         continue
-                if not first and not (matches & {"@prospective", "@emotional", "@creative"} or
-                                      len(matches.intersection(cues(scope, question))) >= 2):
+                keys = matches & query
+                topical = matches & {"@prospective", "@emotional", "@creative"}
+                need_pair = not first and (imperative or not topical)
+                if need_pair and (len(keys) < 2 or self.coordinated and len(_anchors(scope, question, keys)) < 2):
+                    reject("weak_match")
                     continue
-                source_id = origin["source_id"]
                 locator = re.fullmatch(r"m\.([1-9][0-9]{0,18})\.[0-9a-f]{64}", source_id)
                 if not locator or (mid := int(locator[1])) >= min(before, 2**63):
+                    reject("invalid_origin")
                     continue
                 role = "assistant" if own else "user"
                 row = db.execute("""
-                    SELECT m.created_at,m.content,q.content FROM messages m
-                    JOIN messages q ON q.tg_user_id=m.tg_user_id AND q.id=? AND q.role='user'
+                    SELECT m.created_at,m.content,q.content,
+                        m.id IN (SELECT id FROM messages WHERE tg_user_id=? AND id<?
+                                 ORDER BY id DESC LIMIT ?) AS in_window
+                    FROM messages m JOIN messages q ON q.tg_user_id=m.tg_user_id AND q.id=? AND q.role='user'
                     WHERE m.tg_user_id=? AND m.id=? AND m.role=?
-                      AND m.id NOT IN (SELECT id FROM messages WHERE tg_user_id=? AND id<?
-                                       ORDER BY id DESC LIMIT ?)
-                """, (before, uid, mid, role, uid, before, window)).fetchone()
-                if not row or row[2].strip() != question:
+                """, (uid, before, window, before, uid, mid, role)).fetchone()
+                if not row:
+                    reject("unavailable")
                     continue
-                if source_id != self._source_id(scope, mid, role, origin["event_id"], kind, row[0], row[1]):
+                if row[3]:
+                    reject("in_window")
+                    continue
+                if row[2].strip() != question or source_id != self._source_id(
+                    scope, mid, role, origin["event_id"], kind, row[0], row[1]
+                ):
+                    reject("stale")
                     continue
                 if first and db.execute(
                     "SELECT 1 FROM messages WHERE tg_user_id=? AND role=? AND id<? LIMIT 1", (uid, role, mid),
                 ).fetchone():
+                    reject("not_first")
                     continue
+                original = row[1]
+                anchors = _anchors(scope, original, keys) if self.coordinated and not first else []
+                if self.coordinated and need_pair and len(anchors) < 2:
+                    reject("weak_match")
+                    continue
+                if self.coordinated and need_pair:
+                    # Another equally strong source can fall outside the working budget.
+                    coord = memory.get("coordination", {})
+                    if coord.get("status") == "partial" or any(
+                        entry["source_id"] != source_id and entry["hits"] >= len(keys)
+                        for entry in coord.get("index", ())
+                    ):
+                        audit["status"] = "ambiguous"
+                        return {}
+                if result and source_id != resolved:
+                    audit["status"] = "ambiguous"
+                    return {}
+                resolved = source_id
+                spans = _quote_spans(original, anchors)
+                truncated = spans != [[0, len(original)]]
                 label = {"statement": "Мои слова", "reported": "Слова собеседника",
                          "fiction": "Мой художественный текст"}[kind]
-                return {label + " (цитата из сообщения, не подтверждение события)": row[1][:240]}
-        return {}
+                for start, stop in spans:
+                    part = f", фрагмент {start + 1}–{stop} из {len(original)}" if self.coordinated and truncated else ""
+                    result[f"{label} (цитата из сообщения{part}, не подтверждение события)"] = original[start:stop]
+                if not imperative:
+                    break
+        if result:
+            audit.update(status="resolved", source_id=resolved, spans=spans, truncated=truncated)
+        return result
 
     def _link(self, uid: int, message_id: int, event: str, kind: str, quote: str,
               *, due: str | None = None, due_zone: str | None = None) -> bool:
@@ -390,7 +491,7 @@ class MemoryBridge:
                 db.execute("DELETE FROM memory_refs WHERE user_id=? AND event_id=?", (uid, plan_id))
 
     def project(self, uid: int, scope: str, memory: dict[str, Any], scene: SceneContinuity,
-                home_now: datetime, *, exclude: str = "") -> dict[str, object]:
+                home_now: datetime, *, exclude: str = "", audit: dict | None = None) -> dict[str, object]:
         """Разрешаем только локальные источники той же пары, роли и категории."""
         result: dict[str, object] = {}
         collisions = {a["alias"] for a in memory["attention"]["ambiguous"]}
@@ -412,22 +513,51 @@ class MemoryBridge:
                 # Голое имя тёзок не позволяет вернуть поступок одного из них.
                 if trace["matched"] and set(trace["matched"]) <= collisions and trace["zone"] != "prospective":
                     continue
-                row = db.execute("""
-                    SELECT kind, substr(m.content,r.start,r.size), due, due_zone
+                # Pre-routing journals lack created_at. Only a coordinated read needs the full row.
+                extra = ", m.id, m.role, m.created_at, m.content, r.start, r.size" if audit is not None else ""
+                row = db.execute(f"""
+                    SELECT kind, substr(m.content,r.start,r.size), due, due_zone{extra}
                     FROM memory_refs r JOIN messages m ON m.id=r.message_id AND m.tg_user_id=r.user_id
                     WHERE r.user_id=? AND r.event_id=?
                 """, (uid, trace["event_id"])).fetchone()
                 if not row:
                     continue
-                kind, quote, due, zone = row
-                label = types.get((trace["zone"], trace["source"], trace["channel"], kind))
-                if label and (due is None or due == _plan_day(home_now, zone)):
-                    result.setdefault(label, quote.strip().split("\n", 1)[0][:240] if kind == "dream" else quote)
+                kind, quote, due, zone = row[:4]
+                label = types.get((trace["zone"], trace["source"], trace.get("channel"), kind))
+                if not label or label in result:
+                    continue
+                if due is not None and due != _plan_day(home_now, zone):
+                    if audit is not None:
+                        audit["status"] = "out_of_date"
+                    continue
+                if audit is not None:
+                    mid, role, stamp, original, start, size = row[4:]
+                    own = trace["channel"] == "reply"
+                    origin = trace.get("origin", {})
+                    category = "statement" if kind == "plan" else trace["source"]
+                    sid = self._source_id(scope, mid, role, trace["event_id"], category, stamp, original)
+                    if (role != ("assistant" if own else "user") or not quote or start < 1 or size != len(quote)
+                            or trace.get("source_id") != sid or origin.get("source_id") != sid
+                            or origin.get("observer_id") != "kristina_affection"
+                            or origin.get("author_id") != ("kristina_affection" if own else "peer")
+                            or origin.get("event_id") != trace["event_id"] or origin.get("kind") != category
+                            or origin.get("channel") != trace["channel"]):
+                        audit["status"] = "stale"
+                        continue
+                    if kind == "plan":
+                        focus = memory["coordination"]["reflection"]
+                        if (focus["action"] != "revisit_intention" or focus["source_id"] != sid
+                                or focus["intention_id"] != trace["intention_id"] or not due):
+                            audit["status"] = "not_selected"
+                            continue
+                    audit.setdefault("resolved", []).append(sid)
+                result[label] = quote.strip().split("\n", 1)[0][:240] if kind == "dream" else quote
         return result
 
     async def context(
         self, brain: Brain, scope: str, uid: int, scene: SceneContinuity, *,
         labels: list[str], memory: dict[str, Any] | None = None, exclude: str = "", question: str = "",
+        audit: dict | None = None, before: int | None = None, window: int = 20,
     ) -> dict[str, object]:
         # Та же строгая грамматика. Вопрос запускает проверку, но никогда не становится фактом.
         candidate = ""
@@ -437,7 +567,15 @@ class MemoryBridge:
             memory = await brain.recall_memory(scope, cues=labels, probe=[_place(scope, candidate)])
         elif memory is None:
             memory = await brain.recall_memory(scope, cues=labels)
-        data = self.project(uid, scope, memory, scene, _home_now(brain), exclude=exclude)
+        if audit is not None:
+            coord = memory.get("coordination")
+            if not coord:
+                audit["status"] = "unavailable"
+                return {}
+            audit.update(status="no_match", revision=memory["revision"], selection=coord["status"],
+                         candidates=len(coord["index"]), working=len(memory["working"]),
+                         focus=coord["reflection"]["action"], sources=coord["selected_sources"])
+        data = self.project(uid, scope, memory, scene, _home_now(brain), exclude=exclude, audit=audit)
         if candidate:
             probe = memory["probe"]
             evidence = probe["slots"][0]["evidence"]
@@ -447,4 +585,12 @@ class MemoryBridge:
                 data["Проверка места в вопросе"] = [candidate, status]
             elif not scene.place:
                 data["Проверка места в вопросе"] = [candidate, "нет подтверждения"]
+        if audit is not None:
+            if data:
+                audit["status"] = "projected"
+            elif before is not None and audit["status"] == "no_match":
+                # Resolve against the exact packet used above, even after the scene changed.
+                quote_trace: dict[str, Any] = {}
+                data.update(self.routed_quote(uid, scope, memory, question, before, window, trace=quote_trace))
+                audit.update(quote_trace)
         return data
