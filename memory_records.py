@@ -61,7 +61,7 @@ _AFTER = re.compile(r"\bчерез (?:(\d{1,2}|" + "|".join(_NUMBERS) + r") )?(�
 _RELATIVE = re.compile(r"\b(?:послезавтра|завтра|позавчера|вчера|сегодня)\b\s*", re.IGNORECASE)
 _TIMED = re.compile(r"\d|\b(?:завтра|вчера|послезавтра|позавчера|сегодня|через|понедельник|вторник|сред[ауые]|четверг|пятниц|суббот|"
                     r"воскресень|январ|феврал|март|апрел|ма[яе]\b|июн|июл|август|сентябр|октябр|ноябр|декабр|недел|месяц)", re.IGNORECASE)
-_JOKE = re.compile(r"\b(?:шучу|шутк\w*|пошути\w*|прикалыва\w*|прикол\w*|разыгра\w*|ст[её]б\w*|не всерь[её]з|выдумал\w*|наврал\w*)\b", re.IGNORECASE)
+_JOKE = re.compile(r"\b(?:шучу|шутк\w*|пошути\w*|прикалыва\w*|прикол\w*|разыгра\w*|стебусь|стебался|стебалась|не всерь[её]з|выдумал\w*|наврал\w*)\b", re.IGNORECASE)
 _CLOCK = re.compile(r"\b(\d{1,2})[:.](\d{2})\b")
 
 
@@ -341,15 +341,15 @@ class RecordMemoryStore(LongMemoryStore):
                 "ON n.id=r.replaced_by AND n.tg_user_id=r.tg_user_id "
                 "WHERE r.source_id=? AND r.status IN ('outdated','cancelled') ORDER BY r.id", (message_id,)).fetchall()
             unreal = conn.execute("SELECT 1 FROM memory_records WHERE source_id=? AND status='unreal'", (message_id,)).fetchone()
-        joke = self._admitted(message_id)
-        if joke:
-            return f"сказано, возможно, не всерьёз, чуть позже: «{one_line(joke, QUOTE_CHARS)}»"
-        if unreal:
-            return "не всерьёз или не наяву"
-        if not rows:
-            return ""
-        now = "; ".join(dict.fromkeys(str(row[1]) for row in rows if row[1]))
-        return ("Отменено" if all(row[0] == "cancelled" for row in rows) else "Устарело") + (f", теперь: {now}" if now else "")
+        notes = []
+        if joke := self._admitted(message_id):
+            notes.append(f"сказано, возможно, не всерьёз, чуть позже: «{one_line(joke, QUOTE_CHARS)}»")
+        elif unreal:
+            notes.append("не всерьёз или не наяву")
+        if rows:
+            now = "; ".join(dict.fromkeys(str(row[1]) for row in rows if row[1]))
+            notes.append(("Отменено" if all(row[0] == "cancelled" for row in rows) else "Устарело") + (f", теперь: {now}" if now else ""))
+        return "; ".join(notes)
 
     # ----- запись -----
 
@@ -551,7 +551,7 @@ class RecordMemoryStore(LongMemoryStore):
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 "SELECT n.content FROM messages m JOIN messages n ON n.tg_user_id=m.tg_user_id AND n.role='user' AND n.id>m.id "
-                "AND substr(n.created_at,1,10)=substr(m.created_at,1,10) WHERE m.id=? ORDER BY n.id LIMIT 2",
+                "AND substr(n.created_at,1,10)=substr(m.created_at,1,10) WHERE m.id=? AND m.role='user' ORDER BY n.id LIMIT 2",
                 (source_id,)).fetchall() if self._journal(conn) else []
         return next((str(row[0]) for row in rows if _JOKE.search(str(row[0]))), "")
 

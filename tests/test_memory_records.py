@@ -372,3 +372,17 @@ def test_joke_without_a_record_is_still_marked_wherever_it_is_quoted(tmp_path):
     assert [(r.text, r.status) for r in store.records(1)] == [("Справилась", "active"), ("продала машину", "unreal")]
     assert "не всерьёз" in store.stale_note(2).lower() and "да шучу я" in store.stale_note(2)
     assert store.stale_note(1) == ""  # признание из другого дня к этой реплике не относится
+
+
+def test_mention_of_a_joke_hides_neither_a_change_nor_marks_her_words(tmp_path):
+    from sqlite_util import managed_connection
+    path = str(tmp_path / "h.db")
+    journal(path, "живу в Твери", "коллега рассказал шутку", "стебель сломался")
+    store = RecordMemoryStore(path)
+    refresh(store, {"new": [new("r1", "Живёт в Твери", kind="home")]}, talk("живу в Твери"))
+    refresh(store, {"new": [new("r1", "Живёт в Казани", kind="home", replaces=["m1"])]}, talk("я в Казани", start=9))
+    assert "теперь: Живёт в Казани" in store.stale_note(1) and "шутку" in store.stale_note(1)
+    assert store.stale_note(2) == ""
+    with managed_connection(path) as db:
+        db.execute("UPDATE messages SET role='assistant' WHERE id=1")
+    assert "шутку" not in store.stale_note(1)
