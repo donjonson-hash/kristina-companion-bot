@@ -126,6 +126,7 @@ MEMORY_CRITERIA = os.getenv("COMPANION_MEMORY_CRITERIA", "0").strip() == "1"
 MEMORY_PAUSE = os.getenv("COMPANION_MEMORY_PAUSE", "0").strip() == "1"
 MEMORY_TIMING = os.getenv("COMPANION_MEMORY_TIMING", "0").strip() == "1"
 MEMORY_HABIT = os.getenv("COMPANION_MEMORY_HABIT", "0").strip() == "1"
+MEMORY_PREFERENCE = os.getenv("COMPANION_MEMORY_PREFERENCE", "0").strip() == "1"
 OPENING_RECALL = MEMORY_NEURONS and os.getenv("COMPANION_OPENING_RECALL", "0").strip() == "1"
 # Ночью Кристина сама решает, меняют ли разговоры её мнения (night_opinions.py).
 # Пусто — выключено; номера Telegram через запятую — только для них; all — для всех.
@@ -367,6 +368,7 @@ def _build_companion_profile() -> PersonaProfile:
     criteria = priority and MEMORY_CRITERIA
     pause = criteria and MEMORY_PAUSE
     timing = pause and MEMORY_TIMING
+    habit = timing and MEMORY_HABIT
     if isinstance(AI_COMPANION_PACK, PersonaProfile) and is_dataclass(AI_COMPANION_PACK):
         return replace(
             AI_COMPANION_PACK,
@@ -388,7 +390,8 @@ def _build_companion_profile() -> PersonaProfile:
             memory_criteria=criteria,
             memory_pause=pause,
             memory_timing=timing,
-            memory_habit=timing and MEMORY_HABIT,
+            memory_habit=habit,
+            memory_preference=habit and MEMORY_PREFERENCE,
             scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
         )
     return PersonaProfile(
@@ -409,7 +412,8 @@ def _build_companion_profile() -> PersonaProfile:
         memory_criteria=criteria,
         memory_pause=pause,
         memory_timing=timing,
-        memory_habit=timing and MEMORY_HABIT,
+        memory_habit=habit,
+        memory_preference=habit and MEMORY_PREFERENCE,
         scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
     )
 

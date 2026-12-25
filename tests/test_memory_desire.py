@@ -24,12 +24,14 @@ WITH_CRITERIA = replace(PRIORITIZED, memory_criteria=True)
 WITH_PAUSE = replace(WITH_CRITERIA, memory_pause=True)
 WITH_TIMING = replace(WITH_PAUSE, memory_timing=True)
 WITH_HABIT = replace(WITH_TIMING, memory_habit=True)
+WITH_PREFERENCE = replace(WITH_HABIT, memory_preference=True)
 PRIVATE_ID = "hidden-desire-0717"
 PRIVATE_PRIORITY = "hidden-priority-0808"
 PRIVATE_CRITERIA = "hidden-criteria-0909"
 PRIVATE_PAUSE = "hidden-pause-1010"
 PRIVATE_TIMING = "hidden-timing-1111"
 PRIVATE_HABIT = "hidden-habit-1212"
+PRIVATE_PREFERENCE = "hidden-preference-1313"
 
 
 @pytest.mark.parametrize("use_pack", [True, False])
@@ -41,6 +43,7 @@ def test_private_desire_requires_the_whole_memory_route(isolated_bot, use_pack):
                 "MEMORY_COORDINATOR", "MEMORY_ROUTING", "MEMORY_NEURONS")
     for name in switches:
         setattr(bot, name, True)
+    bot.MEMORY_PREFERENCE = True
     bot.MEMORY_HABIT = True
     bot.MEMORY_TIMING = True
     bot.MEMORY_PAUSE = True
@@ -63,13 +66,18 @@ def test_private_desire_requires_the_whole_memory_route(isolated_bot, use_pack):
     bot.MEMORY_TIMING = False
     without_timing = bot._build_companion_profile()
     assert without_timing.memory_pause and not without_timing.memory_timing
-    assert not without_timing.memory_habit
+    assert not without_timing.memory_habit and not without_timing.memory_preference
     bot.MEMORY_HABIT = False
     bot.MEMORY_TIMING = True
     timing_only = bot._build_companion_profile()
     assert timing_only == replace(without_timing, memory_timing=True)
+    assert not timing_only.memory_preference
+    bot.MEMORY_PREFERENCE = False
     bot.MEMORY_HABIT = True
-    assert bot._build_companion_profile() == replace(timing_only, memory_habit=True)
+    habit_only = bot._build_companion_profile()
+    assert habit_only == replace(timing_only, memory_habit=True)
+    bot.MEMORY_PREFERENCE = True
+    assert bot._build_companion_profile() == replace(habit_only, memory_preference=True)
     for name in switches:
         setattr(bot, name, False)
         assert not bot._build_companion_profile().memory_desire
@@ -78,12 +86,13 @@ def test_private_desire_requires_the_whole_memory_route(isolated_bot, use_pack):
         assert not bot._build_companion_profile().memory_pause
         assert not bot._build_companion_profile().memory_timing
         assert not bot._build_companion_profile().memory_habit
+        assert not bot._build_companion_profile().memory_preference
         setattr(bot, name, True)
 
 
 ROUTES = (
     "memory_reflection", "memory_revisit", "memory_desire", "memory_priority",
-    "memory_criteria", "memory_pause", "memory_timing", "memory_habit",
+    "memory_criteria", "memory_pause", "memory_timing", "memory_habit", "memory_preference",
 )
 
 
@@ -101,7 +110,7 @@ def test_legacy_cloud_drops_only_unsupported_routes_at_setup(tmp_path, missing):
 
     async def run():
         client = AsyncBrainEngine(api_key="test", base_url="http://cloud", transport=httpx.MockTransport(serve))
-        brain = CloudBrain(client, profile=WITH_HABIT, appraiser=None,
+        brain = CloudBrain(client, profile=WITH_PREFERENCE, appraiser=None,
                            life_store=AsyncSQLiteStateStore(str(tmp_path / "life.db")))
         try:
             await brain.start()
@@ -120,7 +129,7 @@ def test_legacy_cloud_drops_only_unsupported_routes_at_setup(tmp_path, missing):
 def test_private_intent_never_authorizes_an_outbound_action(isolated_bot, tmp_path, action, reservation):  # noqa: F811
     bot = isolated_bot
     chat = Chat(bot, tmp_path)
-    chat.engine.apply_profile(WITH_HABIT)
+    chat.engine.apply_profile(WITH_PREFERENCE)
 
     async def run():
         async with chat:
@@ -132,6 +141,7 @@ def test_private_intent_never_authorizes_an_outbound_action(isolated_bot, tmp_pa
                         "criteria": {"source_id": PRIVATE_CRITERIA},
                         "pause": {"source_id": PRIVATE_PAUSE},
                         "timing": {"source_id": PRIVATE_TIMING, "habit": {"status": PRIVATE_HABIT}},
+                        "preference": {"source_id": PRIVATE_PREFERENCE},
                     },
                 },
                 "effective_decision": {"action": action},
@@ -153,6 +163,7 @@ def test_private_intent_never_authorizes_an_outbound_action(isolated_bot, tmp_pa
     {"priority": {"selected": None, "pause": {"source_id": PRIVATE_PAUSE}}},
     {"priority": {"selected": None, "timing": {"source_id": PRIVATE_TIMING}}},
     {"priority": {"selected": None, "timing": {"habit": {"status": PRIVATE_HABIT}}}},
+    {"priority": {"selected": None, "preference": {"source_id": PRIVATE_PREFERENCE}}},
     {"desire": {"intention": PRIVATE_ID}, "priority": {"selected": PRIVATE_PRIORITY}},
 ])
 def test_outbound_message_keeps_private_choices_in_core(isolated_bot, tmp_path, caplog, fields):  # noqa: F811
@@ -165,6 +176,8 @@ def test_outbound_message_keeps_private_choices_in_core(isolated_bot, tmp_path, 
         profile = WITH_PAUSE
     if "timing" in fields.get("priority", {}):
         profile = WITH_HABIT if "habit" in fields["priority"]["timing"] else WITH_TIMING
+    if "preference" in fields.get("priority", {}):
+        profile = WITH_PREFERENCE
     chat.engine.apply_profile(profile)
     bot.MEMORY_COORDINATOR = bot.MEMORY_NEURONS = True
     caplog.set_level(logging.INFO)
@@ -192,7 +205,8 @@ def test_outbound_message_keeps_private_choices_in_core(isolated_bot, tmp_path, 
             assert audit and audit["status"] != "error"
             bot._call_llm.assert_awaited_once()
             chat.telegram.assert_awaited_once()
-            for sentinel in (PRIVATE_ID, PRIVATE_PRIORITY, PRIVATE_CRITERIA, PRIVATE_PAUSE, PRIVATE_TIMING, PRIVATE_HABIT):
+            for sentinel in (PRIVATE_ID, PRIVATE_PRIORITY, PRIVATE_CRITERIA, PRIVATE_PAUSE,
+                             PRIVATE_TIMING, PRIVATE_HABIT, PRIVATE_PREFERENCE):
                 assert sentinel not in str(audit)
                 assert sentinel not in str(bot._call_llm.await_args)
                 assert sentinel not in str(chat.telegram.await_args)
