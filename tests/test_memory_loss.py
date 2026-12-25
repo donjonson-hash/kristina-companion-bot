@@ -138,3 +138,21 @@ def test_a_date_is_retried_after_a_failure_without_another_cue(isolated_bot, mon
         assert bot.MEMORY.get(uid).covered_message_id == last
 
     asyncio.run(run())
+
+
+def test_refined_anchor_stays_an_anchor():
+    before = LongMemory(story_events=(StoryEvent("Они поссорились", True),))
+    after = update(before, story_events=[{"what": "Они поссорились из-за карты", "keep": False}])
+    assert after.story_events == (StoryEvent("Они поссорились из-за карты", True),)
+
+
+def test_refined_date_replaces_the_old_wording_on_the_same_day_only():
+    after = update(LongMemory(events=(EXAM,)), events=[{"date": "2026-12-28", "what": "экзамен по физике"}])
+    assert after.events == (MemoryEvent("2026-12-28", "экзамен по физике", "10:00"),)
+    other = update(LongMemory(events=(EXAM,)), events=[{"date": "2026-12-30", "what": "экзамен по физике"}])
+    assert len(other.events) == 2
+
+
+def test_valid_answer_with_nothing_to_remember_moves_the_cursor():
+    after = update(LongMemory(), summary="")
+    assert after.is_empty and after.covered_message_id == 30

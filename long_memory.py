@@ -337,6 +337,10 @@ def _merge_events(
             merged[key] = event
     for event in new:
         key = (event.day, _story_key(event.what))
+        # Уточнённая запись того же дня заменяет прежнюю, иначе о событии напомнят дважды.
+        for old in [k for k, e in merged.items() if e.day == event.day and k != key and _covers(event.what, e.what)]:
+            event = replace(event, time=event.time or merged.pop(old).time)
+            merged.pop(old, None)
         known = merged.get(key)
         merged[key] = replace(known, time=event.time or known.time) if known else event
     ordered = sorted(merged.values(), key=lambda e: (e.day, e.time or "99:99"))
@@ -371,6 +375,9 @@ def _merge_story_events(
             continue
         seen.add(key)
         merged.append(StoryEvent(what=what, keep=bool(item.get("keep"))))
+    # Уточнённое опорное событие остаётся опорным.
+    merged = [replace(new, keep=new.keep or any(e.keep and _covers(new.what, e.what) for e in previous))
+              for new in merged]
     restored = [e for e in previous
                 if e.keep and _story_key(e.what) not in seen and _story_key(e.what) not in dropped_keys
                 and not any(_covers(new.what, e.what) for new in merged)]
@@ -579,7 +586,8 @@ def parse_memory_update(
         covered_message_id=covered_message_id, events=events,
         scene=scene, story_events=story,
     )
-    return None if updated.is_empty else updated
+    # Запомнить бывает нечего. Ответ всё равно пригоден, и эти сообщения уже учтены.
+    return updated
 
 
 def memory_block(memory: LongMemory, today: date | None = None) -> str:
