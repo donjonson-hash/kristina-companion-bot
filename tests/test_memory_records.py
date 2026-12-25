@@ -276,3 +276,11 @@ def test_one_coming_event_gives_one_reminder_and_today_chatter_gives_none(store)
                             new("r1", "Потерялись три машины", when="сегодня")]}, talk("a"))
     assert store.get(1).events == (MemoryEvent("2027-01-22", "Биохимия 22 января", "10:00"),
                                    MemoryEvent("2027-01-22", "Экзамен по физике", ""))
+
+
+def test_refined_record_keeps_its_history(store):
+    refresh(store, {"new": [new("r1", "Живёт в Твери", kind="home")]}, talk("a"))
+    refresh(store, {"new": [new("r1", "Живёт в Казани", kind="home", replaces=["m1"])]}, talk("b", start=2))
+    refresh(store, {"new": [new("r1", "Живёт в Казани у реки", kind="home")]}, talk("c", start=3))
+    old, current = store.records(1)
+    assert old.replaced_by == current.id and store.stale_note(1).endswith("Живёт в Казани у реки")

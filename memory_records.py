@@ -426,6 +426,8 @@ class RecordMemoryStore(LongMemoryStore):
                     # Подробная формулировка не означает, что прежняя стала неправдой: её просто больше нет.
                     if old in detail and _covers(record.text, old.text):
                         conn.execute("DELETE FROM memory_records WHERE id=? AND tg_user_id=?", (old.id, uid))
+                        conn.execute("UPDATE memory_records SET replaced_by=? WHERE replaced_by=? AND tg_user_id=?",
+                                     (record_id, old.id, uid))
                         live.pop(old.id, None)
                     else:
                         close(old, "outdated", record.said, record_id)
