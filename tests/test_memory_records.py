@@ -267,3 +267,12 @@ def test_unrelated_verdict_keeps_both_states(store):
     old = store.records(1)[0]
     refresh(store, {"new": [], "old": {f"m{old.id}": "outdated r1: кардиолог перенёс приём"}}, talk("b", start=2))
     assert [r.status for r in store.records(1)] == ["active", "active"]
+
+
+def test_one_coming_event_gives_one_reminder_and_today_chatter_gives_none(store):
+    refresh(store, {"new": [new("r1", "Биохимия 22 января", kind="event"),
+                            new("r1", "Биохимию сдвинули на 22 января", kind="plan", when="22 января в 10:00"),
+                            new("r1", "Экзамен по физике", kind="event", when="22 января"),
+                            new("r1", "Потерялись три машины", when="сегодня")]}, talk("a"))
+    assert store.get(1).events == (MemoryEvent("2027-01-22", "Биохимия 22 января", "10:00"),
+                                   MemoryEvent("2027-01-22", "Экзамен по физике", ""))

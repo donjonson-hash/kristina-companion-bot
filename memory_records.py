@@ -172,9 +172,29 @@ def _same_state(old: str, new: str) -> bool:
 
 def _related(old: str, new: str) -> bool:
     """Есть ли у двух формулировок общая основа слова, кроме самого «собеседника»."""
-    def stems(text: str) -> set[str]:
-        return {w[:4] for w in _words(text) if len(w) > 3 and not w.startswith("собеседник")}
-    return bool(stems(old) & stems(new))
+    return bool(_stems(old) & _stems(new))
+
+
+def _stems(text: str) -> set[str]:
+    return {w[:4] for w in _words(text) if len(w) > 3 and not w.startswith("собеседник")}
+
+
+def _events(rows: Sequence[Record]) -> tuple[MemoryEvent, ...]:
+    """О чём напоминать: предстоящее на день разговора и касается самого собеседника. Одно событие — один раз."""
+    found: list[MemoryEvent] = []
+    for r in rows:
+        if r.status != "active" or not r.due or r.due <= r.said or r.about not in (PEER, BOTH):
+            continue
+        new = _stems(r.text)
+        for i, event in enumerate(found):
+            old = _stems(event.what)
+            if event.day == r.due and new and old and (old <= new or new <= old):
+                # Прежнее название остаётся: по нему отмечено уже отправленное напоминание.
+                found[i] = MemoryEvent(event.day, event.what, event.time or r.due_time)
+                break
+        else:
+            found.append(MemoryEvent(r.due, r.text, r.due_time))
+    return tuple(found)
 
 
 SYSTEM_PROMPT = (
@@ -297,9 +317,7 @@ class RecordMemoryStore(LongMemoryStore):
         return LongMemory(
             covered_message_id=int(state["covered_message_id"]), scene=str(state["scene"]), continuity=continuity,
             summary=" ".join(r.text for r in [r for r in rows if r.status == "note"][-MAX_NOTES:]),
-            # Напоминание идёт о дне самого собеседника, а не его знакомых.
-            events=tuple(MemoryEvent(r.due, r.text, r.due_time) for r in rows
-                         if r.status == "active" and r.due and r.about in (PEER, BOTH)),
+            events=_events(rows),
             records=rows,
         )
 
