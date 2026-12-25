@@ -9,7 +9,7 @@ from datetime import date
 import pytest
 
 from long_memory import LongMemory, LongMemoryStore, MemoryEvent, event_lines
-from memory_records import RecordMemoryStore, resolve_when
+from memory_records import SCENE_PROMPT, RecordMemoryStore, resolve_when
 
 MONDAY = date(2026, 11, 2)
 TODAY = date(2026, 12, 21)
@@ -53,8 +53,12 @@ def test_unclear_date_is_not_guessed(phrase):
 class FakeLLM:
     def __init__(self, *answers):
         self.answers, self.requests = list(answers), []
+        self.scenes, self.scene_requests = {f"r{i}": "life" for i in range(1, 201)}, []
 
     async def complete(self, messages, **kwargs):
+        if messages[0]["content"] == SCENE_PROMPT:
+            self.scene_requests.append(messages)
+            return self.scenes if isinstance(self.scenes, str) else json.dumps(self.scenes)
         self.requests.append((messages, kwargs))
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
@@ -78,6 +82,8 @@ def refresh(store, answer, messages, uid=1):
             lines.setdefault(str(item.get("src")) if isinstance(item, dict) else "r1", []).append(item)
         answer = {"lines": lines, **{k: v for k, v in answer.items() if k != "new"}}
     llm = FakeLLM(answer)
+    if isinstance(answer, dict):
+        llm.scenes.update({n: "scene" for n in answer.pop("story", [])})
     return asyncio.run(store.refresh(llm, uid, messages)), llm
 
 
@@ -421,3 +427,121 @@ def test_quote_of_something_unreal_or_closed_says_so(tmp_path):
     [lines] = store.quotes(store.get(1)).values()
     marks = {key: next(x for x in lines if key in x).split("»", 1)[1] for key in ("Веры", "Сочи", "Твери")}
     assert "не наяву" in marks["Веры"] and "отменено" in marks["Сочи"] and marks["Твери"] == ""
+
+
+def test_scene_events_stay_apart_from_real_life(store):
+    answer = {"story": ["r1"], "new": [new("r1", "Был солдатом удачи", kind="work"), new("r2", "Работает геодезистом", kind="work"),
+                                       new("r2", "Ранен в плечо", kind="health", status="story"),
+                                       new("r2", "Рейс в Макао", kind="plan", status="story", when="завтра", tense="future")]}
+    refresh(store, answer, talk("я прошёл семь войн", "а вообще я геодезист"))
+    assert [(r.text, r.status) for r in store.records(1)] == [
+        ("Был солдатом удачи", "story"), ("Работает геодезистом", "active"), ("Ранен в плечо", "story"), ("Рейс в Макао", "story")]
+    block = store.block(store.get(1), date(2026, 11, 2))
+    real, story = block.split("Из их общей придуманной истории")
+    assert "геодезистом" in real and "солдатом" not in real and "солдатом" in story and "Макао" in story
+    assert store.get(1).events == ()  # о рейсе из сцены настоящего напоминания не будет
+
+
+def test_scene_never_crowds_out_real_facts(store):
+    refresh(store, {"new": [new(f"r{i}", f"Факт{i} номер {i}") for i in range(1, 61)]}, talk(*["a"] * 60))
+    for part in range(8):
+        refresh(store, {"story": [f"r{i}" for i in range(1, 61)],
+                        "new": [new(f"r{i}", f"Сцена{part}x{i} поворот") for i in range(1, 61)]}, talk(*["b"] * 60, start=100 + part * 60))
+    records, block = store.records(1), store.block(store.get(1), TODAY)
+    assert sum(r.status == "active" for r in records) == 60 and len(records) <= 300
+    assert all(f"Факт{i} " in block for i in range(1, 61))
+    assert "Сцена7x60 " in block and block.count("поворот") <= 30
+
+
+def test_her_gestures_are_not_records(store):
+    said = [(1, "assistant", "смеюсь, ем фасоль, обещаю не уезжать одной", "2026-11-02T15:00:00+00:00")]
+    items = [new("r1", "Смеётся над шуткой", about="Кристина", kind="taste"), new("r1", "Хочет понять, с кем она", about="Кристина", kind="relation"),
+             new("r1", "Обещает не уезжать одной", about="Кристина", kind="promise"),
+             new("r1", "Проснулась от дыма", about="Кристина", kind="event", status="story"),
+             new("r1", "Ест фасоль", about="Кристина", kind="event", status="story")]
+    refresh(store, {"new": items}, said)
+    assert [r.text for r in store.records(1)] == ["Обещает не уезжать одной", "Проснулась от дыма"]
+
+
+def test_old_story_layer_is_adopted_as_story(tmp_path):
+    from long_memory import StoryEvent
+    path = str(tmp_path / "h.db")
+    LongMemoryStore(path).save(1, LongMemory(facts=("Живёт в Твери",), story_events=(StoryEvent("Нашли шатёр", True),), covered_message_id=5))
+    store = RecordMemoryStore(path)
+    store.get(1)
+    assert [(r.text, r.status) for r in store.records(1)] == [("Живёт в Твери", "active"), ("Нашли шатёр", "story")]
+
+
+def test_clock_left_in_the_text_is_kept(store):
+    refresh(store, {"new": [new("r1", "Самолёт в 12:45", kind="plan", when="завтра", tense="future"),
+                            new("r1", "Приём с 9:00 до 11:00", kind="plan", when="завтра", tense="future")]}, talk("завтра самолёт в 12:45"))
+    assert [r.due_time for r in store.records(1)] == ["12:45", ""]
+
+
+def test_changed_scene_event_stays_in_the_scene(store):
+    refresh(store, {"new": [new("r1", "Пароль от сейфа Омега", status="story")]}, talk("пароль Омега"))
+    refresh(store, {"new": [], "old": {"m1": "outdated r1: пароль от сейфа Дельта"}}, talk("пароль теперь Дельта", start=5))
+    assert [(r.text, r.status) for r in store.records(1)] == [("Пароль от сейфа Омега", "outdated"), ("пароль от сейфа Дельта", "story")]
+
+
+def test_unlabelled_reply_keeps_the_scene_going_and_a_bad_answer_is_retried(store):
+    llm = FakeLLM({"lines": {f"r{i}": [new(f"r{i}", f"Поворот{i}")] for i in (1, 2, 3)}, "old": {}})
+    llm.scenes = {"r1": "scene", "r3": "life"}
+    assert asyncio.run(store.refresh(llm, 1, talk("скачем", "стреляю", "мама звонит")))
+    assert [r.status for r in store.records(1)] == ["story", "story", "active"]
+    assert '"where": "сцена"' in llm.requests[0][0][1]["content"]
+    llm.scenes = "не знаю"
+    assert not asyncio.run(store.refresh(llm, 1, talk("дальше", start=4)))
+    assert store.get(1).covered_message_id == 3 and len(llm.requests) == 1
+
+
+def test_common_words_do_not_close_an_illness(store):
+    refresh(store, {"new": [new("r1", "Имеет эпилепсию, врач запретил водить", kind="health"),
+                            new("r1", "Кристина обещает сказку", about="Кристина", kind="promise")]}, talk("a"))
+    refresh(store, {"new": [new("r1", "Имеет травму ребра", kind="health", replaces=["m1"]),
+                            new("r1", "Кристина обещает письмо", about="Кристина", kind="promise", replaces=["m2"])]}, talk("b", start=5))
+    assert [r.status for r in store.records(1)] == ["active"] * 4
+
+
+def test_a_lone_scene_label_in_ordinary_talk_is_ignored(store):
+    ids = [f"r{i}" for i in range(1, 9)]
+    texts = [f"реплика {n}" for n in ids]
+    refresh(store, {"story": ["r1", "r4"], "new": [new(n, f"Сведение{n}") for n in ids]}, talk(*texts))
+    assert {r.status for r in store.records(1)} == {"active"}
+    refresh(store, {"story": ["r6", "r7", "r8"], "new": [new(n, f"Дальше{n}") for n in ids]}, talk(*texts, start=9))
+    refresh(store, {"story": ["r1"], "new": [new(n, f"Потом{n}") for n in ids]}, talk(*texts, start=17))
+    assert [r.text for r in store.records(1) if r.status == "story"] == ["Дальшеr6", "Дальшеr7", "Дальшеr8", "Потомr1"]
+
+
+def test_turn_told_by_her_is_kept_as_story(store):
+    said = [(1, "assistant", "в ящике семена пшеницы, я плачу", "2026-11-02T15:00:00+00:00")]
+    refresh(store, {"story": ["r1"], "new": [new("r1", "Плачет", about="Кристина", kind="relation"),
+                                             new("r1", "В ящике семена пшеницы", about="мы", kind="other")]}, said)
+    assert [(r.text, r.status) for r in store.records(1)] == [("В ящике семена пшеницы", "story")]
+
+
+def test_joke_noted_at_the_confession_marks_the_earlier_reply(store):
+    refresh(store, {"untrue": {"r2": "шутка о директорском кресле"},
+                    "new": [new("r1", "Назначен директором школы", kind="work"), new("r1", "Кот лёг на журнал")]},
+            talk("меня назначили директором! кот лёг на журнал", "шучу"))
+    assert [(r.text, r.status) for r in store.records(1)][:2] == [("Назначен директором школы", "unreal"), ("Кот лёг на журнал", "active")]
+
+
+def test_lone_scene_label_at_the_end_of_ordinary_talk_is_ignored(store):
+    texts = [f"реплика {i}" for i in range(1, 9)]
+    refresh(store, {"story": ["r8"], "new": [new("r8", "Поедет с Никой в Казань", kind="plan")]}, talk(*texts))
+    assert [r.status for r in store.records(1)] == ["active"]
+
+
+def test_scene_goes_on_after_a_short_aside(store):
+    texts = [f"реплика {i}" for i in range(1, 9)]
+    refresh(store, {"story": ["r1", "r2", "r3", "r4", "r7", "r8"],
+                    "new": [new("r5", "Маме оперируют глаз", kind="health"), new("r8", "Ранен в плечо", kind="health")]}, talk(*texts))
+    assert [r.status for r in store.records(1)] == ["active", "story"]
+
+
+def test_labels_wrapped_in_answer_are_read(store):
+    llm = FakeLLM({"lines": {"r1": [new("r1", "Ведёт водовоз")]}, "old": {}})
+    llm.scenes = {"answer": {"r1": "scene"}}
+    assert asyncio.run(store.refresh(llm, 1, talk("завожу водовоз")))
+    assert [r.status for r in store.records(1)] == ["story"]
