@@ -45,11 +45,11 @@ def test_failed_refresh_waits_and_takes_a_smaller_batch(bot, monkeypatch):
         bot.HISTORY.append(1, "user", f"реплика {n}")
     asyncio.run(bot._refresh_long_memory(1))
     asyncio.run(bot._refresh_long_memory(1))
-    assert sizes == [60]
+    assert sizes == [20]
     clock[0] += bot.MEMORY_RETRY_SECONDS + 1
     llm.fail = False
     asyncio.run(bot._refresh_long_memory(1))
-    assert sizes == [60, 40] and 1 not in bot._MEMORY_FAILED
+    assert sizes == [20, 10, 20, 20] and 1 not in bot._MEMORY_FAILED
     assert "Любит чай" in asyncio.run(bot._persona_prompt(1))
 
 
@@ -63,3 +63,23 @@ def test_quote_carries_its_day_and_what_replaced_it(tmp_path):
     bridge.stale_note = lambda mid: "Устарело, теперь: Живёт в Казани" if mid == 7 else ""
     assert bridge._when(7, "2026-11-02T15:00:00+00:00") == "сказано 2026-11-02; Устарело, теперь: Живёт в Казани"
     assert bridge._when(8, "2026-11-02T15:00:00+00:00") == "сказано 2026-11-02"
+
+
+def test_long_backlog_is_read_in_small_batches(bot, monkeypatch):
+    """На 80 репликах сразу модель записывала вдвое-втрое меньше, чем на четырёх пакетах по 20."""
+    sizes = []
+
+    class LLM:
+        async def complete(self, messages, **kwargs):
+            if messages[0]["content"] == SCENE_PROMPT:
+                return json.dumps({f"r{i}": "life" for i in range(1, 81)})
+            sizes.append(messages[1]["content"].count('"n": "r'))
+            return json.dumps({"lines": {"r1": []}})
+
+    monkeypatch.setattr(bot, "APPRAISAL_LLM", LLM())
+    for n in range(150):
+        bot.HISTORY.append(1, "user", f"реплика {n}")
+    asyncio.run(bot._refresh_long_memory(1))
+    assert sizes == [20] * 5
+    asyncio.run(bot._refresh_long_memory(1))
+    assert sizes == [20] * 7 and len(bot.HISTORY.since(1, bot.MEMORY.get(1).covered_message_id)) == 10
