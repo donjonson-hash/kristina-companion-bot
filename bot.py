@@ -120,6 +120,7 @@ MEMORY_COORDINATOR = os.getenv("COMPANION_MEMORY_COORDINATOR", "0").strip() == "
 MEMORY_REAPPRAISAL = os.getenv("COMPANION_MEMORY_REAPPRAISAL", "0").strip() == "1"
 MEMORY_REFLECTION = os.getenv("COMPANION_MEMORY_REFLECTION", "0").strip() == "1"
 MEMORY_REVISIT = os.getenv("COMPANION_MEMORY_REVISIT", "0").strip() == "1"
+MEMORY_DESIRE = os.getenv("COMPANION_MEMORY_DESIRE", "0").strip() == "1"
 OPENING_RECALL = MEMORY_NEURONS and os.getenv("COMPANION_OPENING_RECALL", "0").strip() == "1"
 # Ночью Кристина сама решает, меняют ли разговоры её мнения (night_opinions.py).
 # Пусто — выключено; номера Telegram через запятую — только для них; all — для всех.
@@ -355,6 +356,7 @@ def _build_companion_profile() -> PersonaProfile:
     coordinated = MEMORY_COORDINATOR and MEMORY_NEURONS and MEMORY_ROUTING
     reappraisal = coordinated and MEMORY_REAPPRAISAL
     reflection = reappraisal and MEMORY_REFLECTION
+    revisit = reflection and MEMORY_REVISIT
     if isinstance(AI_COMPANION_PACK, PersonaProfile) and is_dataclass(AI_COMPANION_PACK):
         return replace(
             AI_COMPANION_PACK,
@@ -370,7 +372,8 @@ def _build_companion_profile() -> PersonaProfile:
             memory_coordinator=coordinated,
             memory_reappraisal=reappraisal,
             memory_reflection=reflection,
-            memory_revisit=reflection and MEMORY_REVISIT,
+            memory_revisit=revisit,
+            memory_desire=revisit and MEMORY_DESIRE,
             scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
         )
     return PersonaProfile(
@@ -385,7 +388,8 @@ def _build_companion_profile() -> PersonaProfile:
         memory_coordinator=coordinated,
         memory_reappraisal=reappraisal,
         memory_reflection=reflection,
-        memory_revisit=reflection and MEMORY_REVISIT,
+        memory_revisit=revisit,
+        memory_desire=revisit and MEMORY_DESIRE,
         scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
     )
 
@@ -598,6 +602,9 @@ async def _memory_context(
     try:
         scene = HISTORY.scene_snapshot(user_id, MEMORY.get(user_id)).continuity
         previous = (tick or {}).get("memory")
+        if previous and "desire" in previous:
+            # Внутреннее решение остаётся в исходном такте. Проектору текста оно недоступно.
+            previous = {k: v for k, v in previous.items() if k != "desire"}
         labels: list[str] = []
         exclude = ""
         question = ""
