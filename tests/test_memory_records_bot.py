@@ -9,7 +9,7 @@ import pytest
 
 from companion_memory import MemoryBridge, _only_questions
 from long_memory import LongMemoryStore
-from memory_records import RecordMemoryStore
+from memory_records import SCENE_PROMPT, RecordMemoryStore
 from test_companion_appraisal import isolated_bot  # noqa: F401
 
 
@@ -31,6 +31,8 @@ def test_failed_refresh_waits_and_takes_a_smaller_batch(bot, monkeypatch):
         fail = True
 
         async def complete(self, messages, **kwargs):
+            if messages[0]["content"] == SCENE_PROMPT:
+                return json.dumps({f"r{i}": "life" for i in range(1, 61)})
             sizes.append(messages[1]["content"].count('"n": "r'))
             if self.fail:
                 raise RuntimeError("offline")
