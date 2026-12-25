@@ -117,6 +117,7 @@ ADAPTIVE_LEARNING = os.getenv("COMPANION_ADAPTIVE_LEARNING", "0").strip().lower(
 MEMORY_NEURONS = os.getenv("COMPANION_MEMORY_NEURONS", "1").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_ROUTING = os.getenv("COMPANION_MEMORY_ROUTING", "1").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_COORDINATOR = os.getenv("COMPANION_MEMORY_COORDINATOR", "0").strip() == "1"
+MEMORY_REAPPRAISAL = os.getenv("COMPANION_MEMORY_REAPPRAISAL", "0").strip() == "1"
 OPENING_RECALL = MEMORY_NEURONS and os.getenv("COMPANION_OPENING_RECALL", "0").strip() == "1"
 # Ночью Кристина сама решает, меняют ли разговоры её мнения (night_opinions.py).
 # Пусто — выключено; номера Telegram через запятую — только для них; all — для всех.
@@ -349,6 +350,7 @@ def _derive_base_url(completions_url: str) -> str:
 
 
 def _build_companion_profile() -> PersonaProfile:
+    coordinated = MEMORY_COORDINATOR and MEMORY_NEURONS and MEMORY_ROUTING
     if isinstance(AI_COMPANION_PACK, PersonaProfile) and is_dataclass(AI_COMPANION_PACK):
         return replace(
             AI_COMPANION_PACK,
@@ -361,7 +363,8 @@ def _build_companion_profile() -> PersonaProfile:
             adaptive_learning=ADAPTIVE_LEARNING,
             memory_neurons=MEMORY_NEURONS,
             memory_routing=MEMORY_NEURONS and MEMORY_ROUTING,
-            memory_coordinator=MEMORY_COORDINATOR and MEMORY_NEURONS and MEMORY_ROUTING,
+            memory_coordinator=coordinated,
+            memory_reappraisal=coordinated and MEMORY_REAPPRAISAL,
             scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
         )
     return PersonaProfile(
@@ -373,7 +376,8 @@ def _build_companion_profile() -> PersonaProfile:
         adaptive_learning=ADAPTIVE_LEARNING,
         memory_neurons=MEMORY_NEURONS,
         memory_routing=MEMORY_NEURONS and MEMORY_ROUTING,
-        memory_coordinator=MEMORY_COORDINATOR and MEMORY_NEURONS and MEMORY_ROUTING,
+        memory_coordinator=coordinated,
+        memory_reappraisal=coordinated and MEMORY_REAPPRAISAL,
         scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
     )
 
@@ -601,7 +605,8 @@ async def _memory_context(
             if changed:
                 previous = None
             await HISTORY.neurons.retire(BRAIN, scope, user_id, event)
-        elif previous is None or previous["attention"]["mode"] == "idle":
+        elif previous is None or (previous["attention"]["mode"] == "idle" and "reappraisal" not in previous):
+            # При переосмыслении метки уже учтены до выбора. Сохраняем тот же снимок даже при пустой выдаче.
             recent = HISTORY.recent(user_id, limit=10)
             last = next((m["content"] for m in reversed(recent) if m["role"] == "user"), "")
             labels = cues(scope, last)
@@ -1011,12 +1016,18 @@ async def _send_proactive_if_due(application: Application, user_id: int, recent:
     if BRAIN is None:
         return False
     scope_id = f"companion:{hash_telegram_user(user_id)}"
+    # Одно обращение к ядру. Используем эффективный профиль после согласования с облаком.
+    labels = None
+    if getattr(getattr(BRAIN, "profile", None), "memory_reappraisal", False):
+        last = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
+        labels = cues(scope_id, last)
     # Слот (суточный лимит и кулдаун) занимается до генерации: см. claim_proactive_slot.
     tick = await claim_proactive_slot(
         BRAIN,
         scope_id,
         silence_hours=HISTORY.hours_since_last_user_message(user_id),
         min_silence_hours=PROACTIVE_MIN_SILENCE_HOURS,
+        memory_cues=labels,
     )
     if tick is None:
         return False

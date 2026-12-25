@@ -195,8 +195,11 @@ class LocalBrain:
             memory_cues=memory_cues,
         )
 
-    async def heartbeat_tick(self, *, scope_id: str, commit_proactive_send: bool = False) -> dict[str, Any]:
-        tick = await self.engine.heartbeat_tick(scope_id=scope_id, commit_proactive_send=commit_proactive_send)
+    async def heartbeat_tick(
+        self, *, scope_id: str, commit_proactive_send: bool = False, memory_cues: list[str] | None = None,
+    ) -> dict[str, Any]:
+        fields = {"memory_cues": memory_cues} if memory_cues and self.profile.memory_reappraisal else {}
+        tick = await self.engine.heartbeat_tick(scope_id=scope_id, commit_proactive_send=commit_proactive_send, **fields)
         _note_auto_sleep(self.on_auto_sleep, scope_id, tick)
         return tick
 
@@ -295,7 +298,7 @@ class CloudBrain:
             await self.client.set_character("__default__", sheet)
         except BrainValidationError as exc:
             # 1.19 и 1.20 поддерживают часы сцены, 1.18 только нейроны памяти.
-            optional = ("scene_clock", "memory_neurons", "memory_routing", "memory_coordinator")
+            optional = ("scene_clock", "memory_neurons", "memory_routing", "memory_coordinator", "memory_reappraisal")
             if not exc.detail.startswith("Unknown character fields:") or not any(
                 repr(field) in exc.detail for field in optional
             ):
@@ -308,6 +311,8 @@ class CloudBrain:
                 sheet.pop("memory_routing", None)
             if "memory_routing" not in sheet:
                 sheet.pop("memory_coordinator", None)
+            if "memory_coordinator" not in sheet:
+                sheet.pop("memory_reappraisal", None)
             if not sheet["governor_in_decisions"] and not sheet["governor_axes"]:
                 for field in ("governor_in_decisions", "governor_axes"):
                     if repr(field) in exc.detail:
@@ -447,8 +452,16 @@ class CloudBrain:
             })
         return await self.client.reply(scope_id, reply_id, reply_text[:8000], is_proactive=is_proactive)
 
-    async def heartbeat_tick(self, *, scope_id: str, commit_proactive_send: bool = False) -> dict[str, Any]:
-        tick = await self.client.heartbeat(scope_id, commit_proactive_send=commit_proactive_send)
+    async def heartbeat_tick(
+        self, *, scope_id: str, commit_proactive_send: bool = False, memory_cues: list[str] | None = None,
+    ) -> dict[str, Any]:
+        if memory_cues and self.profile.memory_reappraisal:
+            # SDK 0.6.1 не передаёт метки в heartbeat. Запрос выполняется один раз даже при таймауте.
+            tick = await self._memory_request("POST", "heartbeat", scope_id, {
+                "memory_cues": memory_cues, "commit_proactive_send": commit_proactive_send,
+            })
+        else:
+            tick = await self.client.heartbeat(scope_id, commit_proactive_send=commit_proactive_send)
         _note_auto_sleep(self.on_auto_sleep, scope_id, tick)
         return tick
 

@@ -462,6 +462,7 @@ async def claim_proactive_slot(
     *,
     silence_hours: float | None,
     min_silence_hours: float,
+    memory_cues: list[str] | None = None,
 ) -> dict[str, Any] | None:
     """Один тик сердцебиения; возвращает тик, только если слот проактива занят за нами.
 
@@ -473,7 +474,15 @@ async def claim_proactive_slot(
     выполняется без захвата слота: состояние живёт, но сообщение не уходит.
     """
     ready = silence_hours is not None and silence_hours >= min_silence_hours
-    tick = await brain.heartbeat_tick(scope_id=scope_id, commit_proactive_send=ready)
+    # None сохраняет прежний контракт. Пустой список означает включённый режим без совпадений.
+    fields = {"memory_cues": memory_cues} if memory_cues is not None else {}
+    tick = await brain.heartbeat_tick(scope_id=scope_id, commit_proactive_send=ready, **fields)
+    if memory_cues is not None:
+        effective = tick.get("effective_decision") if isinstance(tick, Mapping) else None
+        if not ready or not isinstance(effective, Mapping) or effective.get("action") != "message":
+            return None
+        reservation = tick.get("reservation_id")
+        return dict(tick) if isinstance(reservation, str) and reservation.strip() else None
     if ready and tick_wants_send(tick):
         return dict(tick)
     return None
