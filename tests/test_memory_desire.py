@@ -20,8 +20,10 @@ from brain_backend import CloudBrain
 ENABLED = replace(PROFILE, memory_neurons=True, memory_routing=True, memory_coordinator=True,
                   memory_reappraisal=True, memory_reflection=True, memory_revisit=True, memory_desire=True)
 PRIORITIZED = replace(ENABLED, memory_priority=True)
+WITH_CRITERIA = replace(PRIORITIZED, memory_criteria=True)
 PRIVATE_ID = "hidden-desire-0717"
 PRIVATE_PRIORITY = "hidden-priority-0808"
+PRIVATE_CRITERIA = "hidden-criteria-0909"
 
 
 @pytest.mark.parametrize("use_pack", [True, False])
@@ -33,19 +35,29 @@ def test_private_desire_requires_the_whole_memory_route(isolated_bot, use_pack):
                 "MEMORY_COORDINATOR", "MEMORY_ROUTING", "MEMORY_NEURONS")
     for name in switches:
         setattr(bot, name, True)
+    bot.MEMORY_CRITERIA = True
     bot.MEMORY_PRIORITY = False
     assert bot._build_companion_profile().memory_desire
     assert not bot._build_companion_profile().memory_priority
+    assert not bot._build_companion_profile().memory_criteria
     bot.MEMORY_PRIORITY = True
+    bot.MEMORY_CRITERIA = False
     assert bot._build_companion_profile().memory_priority
+    assert not bot._build_companion_profile().memory_criteria
+    bot.MEMORY_CRITERIA = True
+    assert bot._build_companion_profile().memory_criteria
     for name in switches:
         setattr(bot, name, False)
         assert not bot._build_companion_profile().memory_desire
         assert not bot._build_companion_profile().memory_priority
+        assert not bot._build_companion_profile().memory_criteria
         setattr(bot, name, True)
 
 
-@pytest.mark.parametrize("missing", ["memory_priority", "memory_desire", "memory_revisit", "memory_reflection"])
+ROUTES = ("memory_reflection", "memory_revisit", "memory_desire", "memory_priority", "memory_criteria")
+
+
+@pytest.mark.parametrize("missing", ROUTES)
 def test_legacy_cloud_drops_only_unsupported_routes_at_setup(tmp_path, missing):
     sheets = []
 
@@ -59,16 +71,14 @@ def test_legacy_cloud_drops_only_unsupported_routes_at_setup(tmp_path, missing):
 
     async def run():
         client = AsyncBrainEngine(api_key="test", base_url="http://cloud", transport=httpx.MockTransport(serve))
-        brain = CloudBrain(client, profile=PRIORITIZED, appraiser=None,
+        brain = CloudBrain(client, profile=WITH_CRITERIA, appraiser=None,
                            life_store=AsyncSQLiteStateStore(str(tmp_path / "life.db")))
         try:
             await brain.start()
-            assert len(sheets) == 2 and sheets[0]["memory_priority"] is True
-            assert "memory_priority" not in sheets[1] and not brain.profile.memory_priority
-            assert ("memory_desire" in sheets[1]) == brain.profile.memory_desire == (missing == "memory_priority")
-            keep_revisit = missing in {"memory_priority", "memory_desire"}
-            assert ("memory_revisit" in sheets[1]) == brain.profile.memory_revisit == keep_revisit
-            assert brain.profile.memory_reflection == (missing != "memory_reflection")
+            assert len(sheets) == 2 and all(sheets[0][route] is True for route in ROUTES)
+            for route in ROUTES:
+                supported = ROUTES.index(route) < ROUTES.index(missing)
+                assert (route in sheets[1]) == getattr(brain.profile, route) == supported
             assert brain.profile.memory_reappraisal
         finally:
             await brain.shutdown()
@@ -80,12 +90,15 @@ def test_legacy_cloud_drops_only_unsupported_routes_at_setup(tmp_path, missing):
 def test_private_intent_never_authorizes_an_outbound_action(isolated_bot, tmp_path, action, reservation):  # noqa: F811
     bot = isolated_bot
     chat = Chat(bot, tmp_path)
-    chat.engine.apply_profile(PRIORITIZED)
+    chat.engine.apply_profile(WITH_CRITERIA)
 
     async def run():
         async with chat:
             bot.BRAIN.heartbeat_tick = AsyncMock(return_value={
-                "memory": {"desire": {"intention": PRIVATE_ID}, "priority": {"selected": PRIVATE_PRIORITY}},
+                "memory": {
+                    "desire": {"intention": PRIVATE_ID},
+                    "priority": {"selected": PRIVATE_PRIORITY, "criteria": {"source_id": PRIVATE_CRITERIA}},
+                },
                 "effective_decision": {"action": action},
                 "reservation_id": reservation,
             })
@@ -101,12 +114,14 @@ def test_private_intent_never_authorizes_an_outbound_action(isolated_bot, tmp_pa
 @pytest.mark.parametrize("fields", [
     {"desire": {"intention": PRIVATE_ID}},
     {"priority": {"selected": PRIVATE_PRIORITY}},
+    {"priority": {"selected": None, "criteria": {"source_id": PRIVATE_CRITERIA}}},
     {"desire": {"intention": PRIVATE_ID}, "priority": {"selected": PRIVATE_PRIORITY}},
 ])
 def test_outbound_message_keeps_private_choices_in_core(isolated_bot, tmp_path, caplog, fields):  # noqa: F811
     bot = isolated_bot
     chat = Chat(bot, tmp_path)
-    chat.engine.apply_profile(PRIORITIZED if "priority" in fields else ENABLED)
+    profile = PRIORITIZED if "priority" in fields else ENABLED
+    chat.engine.apply_profile(WITH_CRITERIA if "criteria" in fields.get("priority", {}) else profile)
     bot.MEMORY_COORDINATOR = bot.MEMORY_NEURONS = True
     caplog.set_level(logging.INFO)
 
@@ -133,7 +148,7 @@ def test_outbound_message_keeps_private_choices_in_core(isolated_bot, tmp_path, 
             assert audit and audit["status"] != "error"
             bot._call_llm.assert_awaited_once()
             chat.telegram.assert_awaited_once()
-            for sentinel in (PRIVATE_ID, PRIVATE_PRIORITY):
+            for sentinel in (PRIVATE_ID, PRIVATE_PRIORITY, PRIVATE_CRITERIA):
                 assert sentinel not in str(audit)
                 assert sentinel not in str(bot._call_llm.await_args)
                 assert sentinel not in str(chat.telegram.await_args)
