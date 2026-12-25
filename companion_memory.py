@@ -6,6 +6,7 @@ import hashlib
 import logging
 import re
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -110,12 +111,19 @@ def _people(scope: str, scene: SceneContinuity) -> list[dict[str, str]]:
     return facts
 
 
+def _only_questions(text: str) -> bool:
+    parts = [part.strip() for part in re.findall(r"[^.!?\n]+[.!?]*", text) if part.strip()]
+    return bool(parts) and all(part.rstrip("!").endswith("?") for part in parts)
+
+
 class MemoryBridge:
     """Ссылки на фрагменты журнала. Нет второго архива текстов и произвольных SQL из Core."""
 
     def __init__(self, path: str, *, opening_recall: bool = False) -> None:
         self.path = path
         self.opening_recall = opening_recall
+        # Включает память записями: цитата получает дату и пометку, если сказанное уже не действует.
+        self.stale_note: Callable[[int], str] | None = None
         with managed_connection(path) as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS memory_refs (
@@ -267,8 +275,16 @@ class MemoryBridge:
                     continue
                 label = {"statement": "Мои слова", "reported": "Слова собеседника",
                          "fiction": "Мой художественный текст"}[kind]
-                return {label + " (цитата из сообщения, не подтверждение события)": row[1][:240]}
+                if self.stale_note is None:
+                    return {label + " (цитата из сообщения, не подтверждение события)": row[1][:240]}
+                if not own and _only_questions(row[1]):
+                    continue  # Его прежний вопрос — не воспоминание.
+                return {f"{label} ({self._when(mid, row[0])}; цитата из сообщения, не подтверждение события)": row[1][:240]}
         return {}
+
+    def _when(self, mid: int, stamp: str) -> str:
+        note = self.stale_note(mid) if self.stale_note else ""
+        return f"сказано {stamp[:10]}" + (f"; {note}" if note else "")
 
     def _link(self, uid: int, message_id: int, event: str, kind: str, quote: str,
               *, due: str | None = None, due_zone: str | None = None) -> bool:
@@ -405,6 +421,7 @@ class MemoryBridge:
         }
         if not memory["working"]:
             return result
+        stamp_column = ", m.created_at" if self.stale_note else ""
         with managed_connection(self.path) as db:
             for trace in memory["working"]:
                 if trace["event_id"] == exclude or trace["reason"] == "recent" or trace["zone"] == "scene":
@@ -412,16 +429,18 @@ class MemoryBridge:
                 # Голое имя тёзок не позволяет вернуть поступок одного из них.
                 if trace["matched"] and set(trace["matched"]) <= collisions and trace["zone"] != "prospective":
                     continue
-                row = db.execute("""
-                    SELECT kind, substr(m.content,r.start,r.size), due, due_zone
+                row = db.execute(f"""
+                    SELECT kind, substr(m.content,r.start,r.size), due, due_zone, m.id{stamp_column}
                     FROM memory_refs r JOIN messages m ON m.id=r.message_id AND m.tg_user_id=r.user_id
                     WHERE r.user_id=? AND r.event_id=?
                 """, (uid, trace["event_id"])).fetchone()
                 if not row:
                     continue
-                kind, quote, due, zone = row
+                kind, quote, due, zone, mid, *stamp = row
                 label = types.get((trace["zone"], trace["source"], trace["channel"], kind))
                 if label and (due is None or due == _plan_day(home_now, zone)):
+                    if self.stale_note is not None and kind == "past":
+                        label += f" ({self._when(mid, stamp[0])})"
                     result.setdefault(label, quote.strip().split("\n", 1)[0][:240] if kind == "dream" else quote)
         return result
 

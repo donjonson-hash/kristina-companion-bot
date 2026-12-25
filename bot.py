@@ -63,10 +63,9 @@ from long_memory import (
     event_lines,
     event_phase,
     has_date_cue,
-    memory_block,
-    refresh_memory,
     upcoming_events,
 )
+from memory_records import RecordMemoryStore
 from sqlite_util import managed_connection
 from reply_behavior import Episode, ExperienceLog, Receipt, reply_messages
 from reply_pacing import DeliveryQueue, paced_delay_seconds, type_for
@@ -148,6 +147,9 @@ PEOPLE_PATH = os.getenv("KRISTINA_PEOPLE_PATH", str(BASE_DIR / "kristina_people.
 LIFE_AUTOUPDATE = os.getenv("KRISTINA_LIFE_AUTOUPDATE", "1") == "1"
 # Через сколько новых сообщений обновлять память о собеседнике (0 — выключить долгую память).
 MEMORY_REFRESH_EVERY = int(os.getenv("MEMORY_REFRESH_EVERY", "20"))
+# Память отдельными записями с датой, источником и статусом (memory_records.py).
+MEMORY_RETRY_SECONDS = 300
+MEMORY_RECORDS = os.getenv("COMPANION_MEMORY_RECORDS", "0").strip() == "1"
 # Если в реплике прозвучала дата, память обновляется сразу, но не чаще раза в столько минут.
 MEMORY_DATE_REFRESH_MINUTES = int(os.getenv("MEMORY_DATE_REFRESH_MINUTES", "15"))
 # В день важного события собеседника Кристина может написать первой в эти часы по его времени.
@@ -185,6 +187,7 @@ USER_GATES = UserGates()
 ERASE_WAIT_SECONDS = 60.0
 _MEMORY_BUSY: set[int] = set()
 _MEMORY_DATE_REFRESHED: dict[int, float] = {}
+_MEMORY_FAILED: dict[int, tuple[int, float]] = {}  # подряд неудач и когда была последняя
 
 
 class PersistentChatHistory:
@@ -328,7 +331,9 @@ class PersistentChatHistory:
 
 
 HISTORY = PersistentChatHistory(CHAT_HISTORY_DB)
-MEMORY = LongMemoryStore(CHAT_HISTORY_DB)
+MEMORY = RecordMemoryStore(CHAT_HISTORY_DB) if MEMORY_RECORDS else LongMemoryStore(CHAT_HISTORY_DB)
+if isinstance(MEMORY, RecordMemoryStore):
+    HISTORY.neurons.stale_note = MEMORY.stale_note
 OPINIONS = night_opinions.OpinionStore(CHAT_HISTORY_DB, enabled=bool(NIGHT_OPINIONS.strip()))
 # Что уже сделано за сутки (текст Кристины, ночная консолидация) — переживает перезапуск.
 MARKS = DailyMarks(CHAT_HISTORY_DB)
@@ -425,12 +430,14 @@ async def _kristina_life() -> str:
     return life_block(BIOGRAPHY, draft_line, draft_day, PEOPLE, people_history)
 
 
-async def _persona_prompt(user_id: int, today: date | None = None, *, memory: LongMemory | None = None) -> str:
+async def _persona_prompt(
+    user_id: int, today: date | None = None, *, memory: LongMemory | None = None, about: str = "",
+) -> str:
     """Персона + биография и текст в работе + память о собеседнике (без блока состояния)."""
     life = await _kristina_life()
     stored = memory if memory is not None else MEMORY.get(user_id)
     live = HISTORY.scene_snapshot(user_id, stored)
-    return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(live, today) + _opinions_block(user_id)
+    return SFW_FLIRT_SYSTEM_PROMPT + life + MEMORY.block(live, today, about) + _opinions_block(user_id)
 
 
 def _opinions_block(user_id: int) -> str:
@@ -659,6 +666,9 @@ async def _refresh_long_memory(user_id: int, mentioned_date: bool = False) -> No
     """
     if MEMORY_REFRESH_EVERY <= 0 or APPRAISAL_LLM is None or user_id in _MEMORY_BUSY:
         return
+    failures, failed_at = _MEMORY_FAILED.get(user_id, (0, 0.0))
+    if failures and time.monotonic() - failed_at < MEMORY_RETRY_SECONDS:
+        return
     pending = HISTORY.since(user_id, MEMORY.get(user_id).covered_message_id)
     urgent = mentioned_date and (
         time.monotonic() - _MEMORY_DATE_REFRESHED.get(user_id, -1e9) >= MEMORY_DATE_REFRESH_MINUTES * 60
@@ -669,7 +679,11 @@ async def _refresh_long_memory(user_id: int, mentioned_date: bool = False) -> No
         _MEMORY_DATE_REFRESHED[user_id] = time.monotonic()
     _MEMORY_BUSY.add(user_id)
     try:
-        await refresh_memory(MEMORY, APPRAISAL_LLM, user_id, pending)
+        # После сбоя: пауза и пакет поменьше, чтобы не платить за тот же запрос на каждой реплике.
+        if await MEMORY.refresh(APPRAISAL_LLM, user_id, pending[:max(10, 80 >> failures)]) or not MEMORY_RECORDS:
+            _MEMORY_FAILED.pop(user_id, None)
+        else:
+            _MEMORY_FAILED[user_id] = (failures + 1, time.monotonic())
     finally:
         _MEMORY_BUSY.discard(user_id)
 
@@ -1225,11 +1239,13 @@ async def generate_reply(
             logger.exception("BrainEngine world context failed for scope=%s", scope_id)
     thought = await _thought_line(scope_id, focus)
     today = _user_today(world_ctx)
+    if isinstance(MEMORY, RecordMemoryStore):
+        recollection = {**recollection, **MEMORY.quotes(memory, spoken)}
     brain_block = _format_brain_context(
         ingest_res, world_ctx, counterpart, tuple(event_lines(memory, today, _user_now(world_ctx))), user_id=user_id,
     )
     messages = reply_messages(
-        await _persona_prompt(user_id, today, memory=memory) + brain_block,
+        await _persona_prompt(user_id, today, memory=memory, about=spoken) + brain_block,
         recent_history, text, focus, thought, recollection=recollection,
     )
     reply = await _call_llm(messages, max_tokens=2500)
