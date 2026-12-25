@@ -197,3 +197,26 @@ def test_cloud_119_preserves_scene_clock_when_routing_is_unsupported(tmp_path: P
             await brain.shutdown()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["local", "cloud"])
+def test_coordinator_delivers_private_focus_via_heartbeat(kind, tmp_path):
+    async def run():
+        profile = replace(ENABLED, memory_routing=True, memory_coordinator=True)
+        async with backend(kind, tmp_path, profile) as brain:
+            await brain.record_assistant_reply(scope_id=SCOPE, reply_id="r1", reply_text="I will write.", is_proactive=False)
+            await brain.record_memory_source(SCOPE, source=MemorySource(
+                source_id="note", observer_id="author", author_id="author", kind="statement",
+                channel="reply", event_id="r1", delivery_id="ok", occurred_at=brain.now(),
+            ))
+            await brain.remember_intention(SCOPE, intention_id="write", reply_id="r1", topic="book",
+                                          target=TARGET, not_before=brain.now() - timedelta(minutes=1))
+            tick = await brain.heartbeat_tick(scope_id=SCOPE)
+            assert "reservation_id" not in tick
+            assert tick["memory"]["coordination"]["reflection"] == {
+                "action": "revisit_intention", "grounds": ["r1"], "intention_id": "write", "source_id": "note",
+            }
+            other = await brain.recall_memory(SCOPE + "0", cues=["book"])
+            assert other["coordination"]["status"] == "no_match" and "note" not in str(other)
+
+    asyncio.run(run())
