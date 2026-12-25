@@ -121,6 +121,7 @@ MEMORY_REAPPRAISAL = os.getenv("COMPANION_MEMORY_REAPPRAISAL", "0").strip() == "
 MEMORY_REFLECTION = os.getenv("COMPANION_MEMORY_REFLECTION", "0").strip() == "1"
 MEMORY_REVISIT = os.getenv("COMPANION_MEMORY_REVISIT", "0").strip() == "1"
 MEMORY_DESIRE = os.getenv("COMPANION_MEMORY_DESIRE", "0").strip() == "1"
+MEMORY_PRIORITY = os.getenv("COMPANION_MEMORY_PRIORITY", "0").strip() == "1"
 OPENING_RECALL = MEMORY_NEURONS and os.getenv("COMPANION_OPENING_RECALL", "0").strip() == "1"
 # Ночью Кристина сама решает, меняют ли разговоры её мнения (night_opinions.py).
 # Пусто — выключено; номера Telegram через запятую — только для них; all — для всех.
@@ -357,6 +358,7 @@ def _build_companion_profile() -> PersonaProfile:
     reappraisal = coordinated and MEMORY_REAPPRAISAL
     reflection = reappraisal and MEMORY_REFLECTION
     revisit = reflection and MEMORY_REVISIT
+    desire = revisit and MEMORY_DESIRE
     if isinstance(AI_COMPANION_PACK, PersonaProfile) and is_dataclass(AI_COMPANION_PACK):
         return replace(
             AI_COMPANION_PACK,
@@ -373,7 +375,8 @@ def _build_companion_profile() -> PersonaProfile:
             memory_reappraisal=reappraisal,
             memory_reflection=reflection,
             memory_revisit=revisit,
-            memory_desire=revisit and MEMORY_DESIRE,
+            memory_desire=desire,
+            memory_priority=desire and MEMORY_PRIORITY,
             scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
         )
     return PersonaProfile(
@@ -389,7 +392,8 @@ def _build_companion_profile() -> PersonaProfile:
         memory_reappraisal=reappraisal,
         memory_reflection=reflection,
         memory_revisit=revisit,
-        memory_desire=revisit and MEMORY_DESIRE,
+        memory_desire=desire,
+        memory_priority=desire and MEMORY_PRIORITY,
         scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
     )
 
@@ -587,6 +591,9 @@ def _last_delivered_reply(user_id: int) -> int | None:
         return None
 
 
+_PRIVATE_MEMORY_FIELDS = frozenset({"desire", "priority"})
+
+
 async def _memory_context(
     user_id: int, *, tick: dict[str, Any] | None = None, incoming: tuple[int, str, str] | None = None,
 ) -> dict[str, object]:
@@ -602,9 +609,9 @@ async def _memory_context(
     try:
         scene = HISTORY.scene_snapshot(user_id, MEMORY.get(user_id)).continuity
         previous = (tick or {}).get("memory")
-        if previous and "desire" in previous:
+        if previous and not _PRIVATE_MEMORY_FIELDS.isdisjoint(previous):
             # Внутреннее решение остаётся в исходном такте. Проектору текста оно недоступно.
-            previous = {k: v for k, v in previous.items() if k != "desire"}
+            previous = {k: v for k, v in previous.items() if k not in _PRIVATE_MEMORY_FIELDS} or None
         labels: list[str] = []
         exclude = ""
         question = ""
