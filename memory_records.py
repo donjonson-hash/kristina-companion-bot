@@ -61,7 +61,12 @@ _AFTER = re.compile(r"\bчерез (?:(\d{1,2}|" + "|".join(_NUMBERS) + r") )?(�
 _RELATIVE = re.compile(r"\b(?:послезавтра|завтра|позавчера|вчера|сегодня)\b\s*", re.IGNORECASE)
 _TIMED = re.compile(r"\d|\b(?:завтра|вчера|послезавтра|позавчера|сегодня|через|понедельник|вторник|сред[ауые]|четверг|пятниц|суббот|"
                     r"воскресень|январ|феврал|март|апрел|ма[яе]\b|июн|июл|август|сентябр|октябр|ноябр|декабр|недел|месяц)", re.IGNORECASE)
-_JOKE = re.compile(r"\b(?:шучу|шутк\w*|пошути\w*|прикалыва\w*|прикол\w*|разыгра\w*|стебусь|стебался|стебалась|не всерь[её]з|выдумал\w*|наврал\w*)\b", re.IGNORECASE)
+_JOKE = re.compile(r"\b(?:шучу|шутк\w*|пошути\w*|прикалываюсь|прикалывался|прикалывалась|прикол|приколы|разыгра\w*|стебусь|стебался|стебалась|не всерь[её]з|выдумал\w*|наврал\w*)\b", re.IGNORECASE)
+# День отсчитан от другого события. «Завтра после обеда» сюда не относится: это время дня.
+_ANCHORED = re.compile(
+    r"\b(?:через|спустя)\b.*\b(?:после|от)\b|"
+    rf"\b(?:после|перед|от) (?:(?:ближайш|следующ|прошл|эт)\w* )?(?:\d{{1,2}}(?:-?го)? (?:{'|'.join(_MONTHS)})|\d{{1,2}}-?го\b|"
+    rf"{_DAY_WORD}|{'|'.join(_WEEKDAYS)}|\d{{4}}-\d{{2}}-\d{{2}})")
 _CLOCK = re.compile(r"\b(\d{1,2})[:.](\d{2})\b")
 
 
@@ -89,8 +94,8 @@ def _month_later(day: date, months: int) -> date:
 def resolve_when(phrase: str, said: date, *, past: bool = False) -> date | None:
     """Перевести сказанное в календарный день. None, если день из слов не следует: догадок нет."""
     text = " ".join(str(phrase).casefold().replace("ё", "е").split())
-    if re.search(r"\b(?:после|перед|от)\b", text):
-        return None  # Отсчёт от другого события: по одной фразе день не найти.
+    if _ANCHORED.search(text):
+        return None
     if found := re.search(r"\b(\d{4})-(\d{2})-(\d{2})\b", text):
         return _day(*map(int, found.groups()))
     if found := _NAMED.search(text):
@@ -527,6 +532,8 @@ class RecordMemoryStore(LongMemoryStore):
         for r in memory.records:  # Одну реплику приводим один раз; важное и сроки сильнее мелочей.
             if r.quote and r.status != "note" and (r.source_id not in rows or r.kind in IMPORTANT):
                 rows[r.source_id] = r
+        # Из одной реплики бывает и правда, и сон: пометка нужна, только если действующих записей из неё нет.
+        valid = {r.source_id for r in memory.records if r.status == "active"}
         wanted = {w[:5] for w in _words(about) if len(w) > 3}
 
         def weight(r: Record) -> tuple[bool, int, bool, int]:
@@ -539,7 +546,9 @@ class RecordMemoryStore(LongMemoryStore):
             day = date.fromisoformat(r.said) if r.said else None
             when = f"{day.isoformat()}, {_WEEKDAYS_RU[day.weekday()]}" if day else "дата неизвестна"
             joke = self._admitted(r.source_id)
-            lines.append(f"{when}: «{one_line(r.quote, QUOTE_CHARS)}»" + (f"; чуть позже: «{one_line(joke, QUOTE_CHARS)}»" if joke else ""))
+            mark = "" if r.source_id in valid else _QUOTE_MARKS.get(r.status, "")
+            lines.append(f"{when}: «{one_line(r.quote, QUOTE_CHARS)}»" + (f"; чуть позже: «{one_line(joke, QUOTE_CHARS)}»" if joke else "")
+                         + (f" ({mark})" if mark else ""))
         return {"Точные слова собеседника (как сказано в указанный день; позднее важнее раннего)": lines} if lines else {}
 
     @staticmethod
@@ -557,6 +566,9 @@ class RecordMemoryStore(LongMemoryStore):
 
     def block(self, memory: LongMemory, today: date | None = None, about: str = "") -> str:
         return records_block(memory, today or datetime.now(timezone.utc).date(), about)
+
+
+_QUOTE_MARKS = {"unreal": "не наяву или не всерьёз", "rumour": "слух", "outdated": "уже не так", "cancelled": "отменено"}
 
 
 def _said(message: Sequence[Any]) -> date:

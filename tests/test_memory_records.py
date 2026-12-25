@@ -386,3 +386,38 @@ def test_mention_of_a_joke_hides_neither_a_change_nor_marks_her_words(tmp_path):
     with managed_connection(path) as db:
         db.execute("UPDATE messages SET role='assistant' WHERE id=1")
     assert "шутку" not in store.stale_note(1)
+
+
+@pytest.mark.parametrize(("phrase", "expected"), [
+    ("завтра после обеда", date(2026, 11, 3)),
+    ("в пятницу после работы", date(2026, 11, 6)),
+    ("завтра после 18:00", date(2026, 11, 3)),
+    ("22 января перед парами", date(2027, 1, 22)),
+    ("через две недели после премьеры", None),
+    ("через неделю от субботы", None),
+    ("после ближайшей субботы", None),
+    ("перед 20 января", None),
+    ("после двадцатого января", None),
+])
+def test_time_of_day_is_not_counting_from_another_event(phrase, expected):
+    assert resolve_when(phrase, date(2026, 11, 2)) == expected
+
+
+def test_cool_is_not_an_admitted_joke(tmp_path):
+    path = str(tmp_path / "h.db")
+    journal(path, "у меня аллергия на орехи", "прикольно, спасибо", "живу в Твери", "это прикол был")
+    store = RecordMemoryStore(path)
+    assert store.stale_note(1) == "" and "прикол" in store.stale_note(3)
+
+
+def test_quote_of_something_unreal_or_closed_says_so(tmp_path):
+    path, said = str(tmp_path / "h.db"), ("у Веры дочку в роддоме подменили", "еду в Сочи", "живу в Твери, а снилась Луна")
+    journal(path, *said)
+    store = RecordMemoryStore(path)
+    refresh(store, {"new": [new("r1", "Вере подменили дочку (сериал)", status="unreal"), new("r2", "Едет в Сочи", kind="plan"),
+                            new("r3", "Живёт в Твери", kind="home"), new("r3", "Снилась Луна", status="unreal")]}, talk(*said))
+    trip = next(r for r in store.records(1) if "Сочи" in r.text)
+    refresh(store, {"new": [], "old": {f"m{trip.id}": "cancelled r1: поездка в Сочи отменена"}}, talk("Сочи отменили", start=9))
+    [lines] = store.quotes(store.get(1)).values()
+    marks = {key: next(x for x in lines if key in x).split("»", 1)[1] for key in ("Веры", "Сочи", "Твери")}
+    assert "не наяву" in marks["Веры"] and "отменено" in marks["Сочи"] and marks["Твери"] == ""
