@@ -6,7 +6,7 @@ aiosqlite>=0.20.0
 fastapi>=0.115.0
 uvicorn>=0.30.0
 edge-tts>=6.1.12
-kristina-brain-core @ git+https://github.com/donjonson-hash/kristina-brain-core.git@f6774e5b7ea3b55bd8f93473c60d27a74e607c02
+kristina-brain-core @ git+https://github.com/donjonson-hash/kristina-brain-core.git@2cb774e1214a6ec0cb4e2ab1d6d909ad404d7b5a
 # Клиент облака BrainEngine для COMPANION_BRAIN_BACKEND=cloud (ADR-0005)
 # Зафиксирован до появления публичных методов памяти. Адаптер использует транспорт этой версии.
 brainengine-sdk==0.6.1
