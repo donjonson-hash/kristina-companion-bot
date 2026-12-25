@@ -692,7 +692,7 @@ async def _refresh_long_memory(user_id: int, mentioned_date: bool = False) -> No
             _MEMORY_FAILED.pop(user_id, None)
             failures = 0
             pending = HISTORY.since(user_id, MEMORY.get(user_id).covered_message_id)
-            if len(pending) < MEMORY_REFRESH_EVERY:
+            if not pending or (len(pending) < MEMORY_REFRESH_EVERY and not urgent):
                 return
     finally:
         _MEMORY_BUSY.discard(user_id)

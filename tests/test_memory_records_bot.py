@@ -83,3 +83,17 @@ def test_long_backlog_is_read_in_small_batches(bot, monkeypatch):
     assert sizes == [20] * 5
     asyncio.run(bot._refresh_long_memory(1))
     assert sizes == [20] * 7 and len(bot.HISTORY.since(1, bot.MEMORY.get(1).covered_message_id)) == 10
+
+
+def test_reply_with_a_date_is_read_at_once_behind_a_backlog(bot, monkeypatch):
+    class LLM:
+        async def complete(self, messages, **kwargs):
+            if messages[0]["content"] == SCENE_PROMPT:
+                return json.dumps({f"r{i}": "life" for i in range(1, 21)})
+            return json.dumps({"lines": {"r1": []}})
+
+    monkeypatch.setattr(bot, "APPRAISAL_LLM", LLM())
+    for n in range(25):
+        bot.HISTORY.append(1, "user", f"реплика {n}")
+    asyncio.run(bot._refresh_long_memory(1, mentioned_date=True))
+    assert not bot.HISTORY.since(1, bot.MEMORY.get(1).covered_message_id)
