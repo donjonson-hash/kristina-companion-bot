@@ -150,6 +150,8 @@ LIFE_AUTOUPDATE = os.getenv("KRISTINA_LIFE_AUTOUPDATE", "1") == "1"
 MEMORY_REFRESH_EVERY = int(os.getenv("MEMORY_REFRESH_EVERY", "20"))
 # Если в реплике прозвучала дата, память обновляется сразу, но не чаще раза в столько минут.
 MEMORY_DATE_REFRESH_MINUTES = int(os.getenv("MEMORY_DATE_REFRESH_MINUTES", "15"))
+# После неудачного обновления памяти следующая попытка — не раньше чем через столько секунд.
+MEMORY_RETRY_SECONDS = 300
 # В день важного события собеседника Кристина может написать первой в эти часы по его времени.
 EVENT_REMINDER_FROM_HOUR = int(os.getenv("EVENT_REMINDER_FROM_HOUR", "10"))
 EVENT_REMINDER_TO_HOUR = int(os.getenv("EVENT_REMINDER_TO_HOUR", "21"))
@@ -185,6 +187,7 @@ USER_GATES = UserGates()
 ERASE_WAIT_SECONDS = 60.0
 _MEMORY_BUSY: set[int] = set()
 _MEMORY_DATE_REFRESHED: dict[int, float] = {}
+_MEMORY_FAILED: dict[int, tuple[int, float]] = {}  # неудачи подряд и время последней
 
 
 class PersistentChatHistory:
@@ -656,20 +659,31 @@ async def _refresh_long_memory(user_id: int, mentioned_date: bool = False) -> No
     Обычно — когда накопилось MEMORY_REFRESH_EVERY новых сообщений. Если в реплике прозвучала
     дата (mentioned_date), — сразу, иначе «завтра» успело бы пройти; такие внеочередные
     обновления не чаще раза в MEMORY_DATE_REFRESH_MINUTES на собеседника.
+
+    После неудачи — пауза и меньший пакет: негодный ответ не должен ни повторяться
+    на каждой реплике, ни навсегда остановить память. Сообщения при этом не пропускаются.
     """
     if MEMORY_REFRESH_EVERY <= 0 or APPRAISAL_LLM is None or user_id in _MEMORY_BUSY:
         return
+    failures, failed_at = _MEMORY_FAILED.get(user_id, (0, 0.0))
+    if failures and time.monotonic() - failed_at < MEMORY_RETRY_SECONDS:
+        return
     pending = HISTORY.since(user_id, MEMORY.get(user_id).covered_message_id)
-    urgent = mentioned_date and (
+    urgent = bool(failures) or (mentioned_date and (
         time.monotonic() - _MEMORY_DATE_REFRESHED.get(user_id, -1e9) >= MEMORY_DATE_REFRESH_MINUTES * 60
-    )
+    ))
     if not pending or (len(pending) < MEMORY_REFRESH_EVERY and not urgent):
         return
     if urgent:
         _MEMORY_DATE_REFRESHED[user_id] = time.monotonic()
     _MEMORY_BUSY.add(user_id)
+    generation = MEMORY.generation(user_id)
     try:
-        await refresh_memory(MEMORY, APPRAISAL_LLM, user_id, pending)
+        batch = pending[:max(10, 80 >> failures)]
+        if await refresh_memory(MEMORY, APPRAISAL_LLM, user_id, batch):
+            _MEMORY_FAILED.pop(user_id, None)
+        elif MEMORY.generation(user_id) == generation:  # очистка во время запроса — не сбой
+            _MEMORY_FAILED[user_id] = (failures + 1, time.monotonic())
     finally:
         _MEMORY_BUSY.discard(user_id)
 
@@ -1425,6 +1439,7 @@ async def clear_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         lang = detect_user_lang(user.language_code)
         HISTORY.clear(user.id)
         MEMORY.clear(user.id)
+        _MEMORY_FAILED.pop(user.id, None)
         OPINIONS.clear(user.id)
         if BRAIN is not None:
             try:
@@ -1468,6 +1483,7 @@ async def _erase_user(user_id: int, chat_id: int) -> None:
             STARS_SERVICE.pop_turn_footer(user_id)
             CHANNEL_NUDGE_GATE.forget(user_id)
             _MEMORY_DATE_REFRESHED.pop(user_id, None)
+            _MEMORY_FAILED.pop(user_id, None)
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
