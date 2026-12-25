@@ -94,7 +94,7 @@ def test_a_change_keeps_both_states_apart_and_links_the_source(store):
     first, second = store.records(1)
     assert (first.status, first.replaced_by, second.status, second.source_id) == ("outdated", second.id, "active", 5)
     block = store.block(store.get(1), TODAY)
-    assert "Живёт в Казани" in block and "раньше: Живёт в Твери" in block
+    assert "Живёт в Казани" in block and "до этого: Живёт в Твери" in block
     assert store.stale_note(1).startswith("Устарело") and store.stale_note(5) == ""
 
 
@@ -139,7 +139,7 @@ def test_events_of_other_people_and_cancelled_ones_do_not_trigger_reminders(stor
     refresh(store, {"new": [], "old": {str(trip.id): "cancelled r1: поездка отменена"}}, talk("Сочи отменили", start=3))
     assert store.get(1).events == ()
     block = store.block(store.get(1), TODAY)
-    assert "Поездка в Сочи" in block and "отменено" in block
+    assert "Поездка в Сочи" in block and "поездка отменена" in block
 
 
 def test_repeated_or_detailed_record_does_not_duplicate(store):
@@ -253,12 +253,12 @@ def test_exact_words_about_time_travel_as_data(tmp_path):
     refresh(store, {"new": [new("r1", "Ходил к врачу", kind="health"), new("r2", "Любит чай")]},
             talk("вчера наконец к врачу сходил", "люблю чай", day="2026-11-21"))
     [lines] = store.quotes(store.get(1)).values()
-    assert lines == ["2026-11-21, суббота: «вчера наконец к врачу сходил»"]
+    assert lines == ["2026-11-21, суббота: «вчера наконец к врачу сходил»", "2026-11-21, суббота: «люблю чай»"]
     assert "наконец" not in store.block(store.get(1), TODAY)
 
 
 def test_named_date_left_in_the_text_is_still_an_event_day(store):
-    refresh(store, {"new": [new("r1", "Биохимия 22 января"), new("r1", "Анатомия 12 января, химия 19 января")]}, talk("a"))
+    refresh(store, {"new": [new("r1", "Биохимия 22 января"), new("r1", "Анатомия 12 января, химия 19 января")]}, talk("биохимия двадцать второго, а анатомия 12 января и химия 19 января"))
     assert [r.due for r in store.records(1)] == ["2027-01-22", ""]
 
 
@@ -273,7 +273,7 @@ def test_one_coming_event_gives_one_reminder_and_today_chatter_gives_none(store)
     refresh(store, {"new": [new("r1", "Биохимия 22 января", kind="event"),
                             new("r1", "Биохимию сдвинули на 22 января", kind="plan", when="22 января в 10:00"),
                             new("r1", "Экзамен по физике", kind="event", when="22 января"),
-                            new("r1", "Потерялись три машины", when="сегодня")]}, talk("a"))
+                            new("r1", "Потерялись три машины", when="сегодня")]}, talk("биохимию сдвинули на 22 января, в 10"))
     assert store.get(1).events == (MemoryEvent("2027-01-22", "Биохимия 22 января", "10:00"),
                                    MemoryEvent("2027-01-22", "Экзамен по физике", ""))
 
@@ -298,5 +298,77 @@ def test_lost_negation_is_a_change(store):
 
 def test_state_that_already_holds_began_in_the_past(store):
     refresh(store, {"new": [new("r1", "Не курит", when="с 8 октября", tense="now"),
-                            new("r1", "Работает старшей", when="с 8 января", tense="future")]}, talk("a"))
+                            new("r1", "Работает старшей", when="с 8 января", tense="future")]}, talk("не курю с 8 октября, а с восьмого января буду старшей"))
     assert [r.due for r in store.records(1)] == ["2026-10-08", "2027-01-08"]
+
+
+def journal(path, *texts):
+    from sqlite_util import managed_connection
+    with managed_connection(path) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, tg_user_id INTEGER, role TEXT, content TEXT, created_at TEXT)")
+        for i, text in enumerate(texts, 1):
+            db.execute("INSERT INTO messages VALUES (?, 1, 'user', ?, '')", (i, text))
+
+
+def test_joke_admitted_later_is_not_a_fact(tmp_path):
+    path, said = str(tmp_path / "h.db"), ("всё, продала машину. и кота покормила", "да шучу я, в пробке стою")
+    journal(path, *said)
+    store = RecordMemoryStore(path)
+    _, llm = refresh(store, {"untrue": {"r1": "продала машину"}, "new": [new("r1", "Продала машину"), new("r1", "Покормила кота")]}, talk(*said))
+    assert [(r.text, r.status) for r in store.records(1)] == [("Продала машину", "unreal"), ("Покормила кота", "active")]
+    assert "признаёт шутку" in llm.requests[0][0][1]["content"]
+    [lines] = store.quotes(store.get(1)).values()
+    assert any("продала машину" in line and "да шучу я" in line for line in lines)
+
+
+def test_important_words_reach_the_reply_exactly(tmp_path):
+    path = str(tmp_path / "h.db")
+    journal(path, "говорит вылитый отец. его в 23м не стало")
+    store = RecordMemoryStore(path)
+    refresh(store, {"new": [new("r1", "Отец умер в 23 года", kind="loss")]}, talk("говорит вылитый отец. его в 23м не стало"))
+    assert "его в 23м не стало" in str(store.quotes(store.get(1)))
+
+
+def test_date_the_person_never_said_is_dropped(store):
+    refresh(store, {"new": [new("r1", "Стоит стент", when="24 октября", tense="past"),
+                            new("r2", "Премьера", when="через две недели после субботы", tense="future")]},
+            talk("в октябре двадцать четвёртого стент ставили", "премьера через две недели после субботы"))
+    assert [r.due for r in store.records(1)] == ["", ""]
+
+
+def test_changed_record_shows_both_states_with_days(store):
+    refresh(store, {"new": [new("r1", "Ходит на Самару", kind="work")]}, talk("a"))
+    refresh(store, {"new": [], "old": {"m1": "outdated r1: на Самару больше не ходит"}}, talk("b", start=2, day="2026-11-20"))
+    line = next(x for x in store.block(store.get(1), TODAY).splitlines() if "больше не ходит" in x)
+    assert "до этого: Ходит на Самару" in line and "2 ноября" in line and "больше не так" not in line
+
+
+@pytest.mark.parametrize(("said", "phrase", "expected"), [
+    ("сдвинули на двадцать второе", "22 января", "2027-01-22"),
+    ("третьего января поедем", "3 января", "2027-01-03"),
+    ("завтра в пять", "завтра в 17:00", "2026-11-03"),
+    ("в субботу похоронили", "2026-12-02", ""),
+])
+def test_day_of_month_must_have_been_said(store, said, phrase, expected):
+    refresh(store, {"new": [new("r1", "Событие", when=phrase, tense="future")]}, talk(said))
+    assert store.records(1)[0].due == expected
+
+
+def test_records_without_reply_numbers_are_matched_by_words(store):
+    answer = {"lines": [{"about": "собеседник", "text": "Работает геодезистом", "kind": "work"},
+                        {"about": "собеседник", "text": "Обожает устриц", "kind": "taste"}]}
+    assert refresh(store, answer, talk("привет, как ты", "я же геодезист, не пекарь"))[0]
+    assert [(r.text, r.source_id) for r in store.records(1)] == [("Работает геодезистом", 2)]
+
+
+def test_joke_without_a_record_is_still_marked_wherever_it_is_quoted(tmp_path):
+    from sqlite_util import managed_connection
+    path, said = str(tmp_path / "h.db"), ("справилась уже", "всё, продала машину", "да шучу я")
+    journal(path, *said)
+    with managed_connection(path) as db:
+        db.execute("UPDATE messages SET created_at=CASE id WHEN 1 THEN '2026-11-01T10:00' ELSE '2026-11-02T10:00' END")
+    store = RecordMemoryStore(path)
+    refresh(store, {"untrue": {"r2": "продала машину"}, "new": [new("r1", "Справилась")]}, talk(*said))
+    assert [(r.text, r.status) for r in store.records(1)] == [("Справилась", "active"), ("продала машину", "unreal")]
+    assert "не всерьёз" in store.stale_note(2).lower() and "да шучу я" in store.stale_note(2)
+    assert store.stale_note(1) == ""  # признание из другого дня к этой реплике не относится
