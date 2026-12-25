@@ -9,7 +9,7 @@ from datetime import date
 import pytest
 
 from long_memory import LongMemory, LongMemoryStore, MemoryEvent, event_lines
-from memory_records import SCENE_PROMPT, RecordMemoryStore, resolve_when
+from memory_records import SCENE_PROMPT, START_PROMPT, RecordMemoryStore, resolve_when
 
 MONDAY = date(2026, 11, 2)
 TODAY = date(2026, 12, 21)
@@ -50,12 +50,21 @@ def test_unclear_date_is_not_guessed(phrase):
     assert resolve_when(phrase, MONDAY) is None
 
 
+NO_SCENE = '{"scenes": []}'
+
+
 class FakeLLM:
     def __init__(self, *answers):
         self.answers, self.requests = list(answers), []
+        self.start, self.starts = None, 0  # None — начало сцены там, где её пометил первый вопрос
         self.scenes, self.scene_requests = {f"r{i}": "life" for i in range(1, 201)}, []
 
     async def complete(self, messages, **kwargs):
+        if messages[0]["content"] == START_PROMPT:
+            self.starts += 1
+            labels = self.scenes.get("answer", self.scenes)
+            first = next((n for n, label in labels.items() if label == "scene"), "r1")
+            return self.start if self.start is not None else json.dumps({"scenes": [{"place": "замок", "from": first}]})
         if messages[0]["content"] == SCENE_PROMPT:
             self.scene_requests.append(messages)
             return self.scenes if isinstance(self.scenes, str) else json.dumps(self.scenes)
@@ -75,13 +84,14 @@ def store(tmp_path):
     return RecordMemoryStore(str(tmp_path / "history.db"))
 
 
-def refresh(store, answer, messages, uid=1):
+def refresh(store, answer, messages, uid=1, start=None):
     if isinstance(answer, dict) and isinstance(answer.get("new"), list):
         lines = {}
         for item in answer["new"]:
             lines.setdefault(str(item.get("src")) if isinstance(item, dict) else "r1", []).append(item)
         answer = {"lines": lines, **{k: v for k, v in answer.items() if k != "new"}}
     llm = FakeLLM(answer)
+    llm.start = start
     if isinstance(answer, dict):
         llm.scenes.update({n: "scene" for n in answer.pop("story", [])})
     return asyncio.run(store.refresh(llm, uid, messages)), llm
@@ -506,7 +516,7 @@ def test_common_words_do_not_close_an_illness(store):
 def test_a_lone_scene_label_in_ordinary_talk_is_ignored(store):
     ids = [f"r{i}" for i in range(1, 9)]
     texts = [f"реплика {n}" for n in ids]
-    refresh(store, {"story": ["r1", "r4"], "new": [new(n, f"Сведение{n}") for n in ids]}, talk(*texts))
+    refresh(store, {"story": ["r1", "r4"], "new": [new(n, f"Сведение{n}") for n in ids]}, talk(*texts), start=NO_SCENE)
     assert {r.status for r in store.records(1)} == {"active"}
     refresh(store, {"story": ["r6", "r7", "r8"], "new": [new(n, f"Дальше{n}") for n in ids]}, talk(*texts, start=9))
     refresh(store, {"story": ["r1"], "new": [new(n, f"Потом{n}") for n in ids]}, talk(*texts, start=17))
@@ -529,7 +539,7 @@ def test_joke_noted_at_the_confession_marks_the_earlier_reply(store):
 
 def test_lone_scene_label_at_the_end_of_ordinary_talk_is_ignored(store):
     texts = [f"реплика {i}" for i in range(1, 9)]
-    refresh(store, {"story": ["r8"], "new": [new("r8", "Поедет с Никой в Казань", kind="plan")]}, talk(*texts))
+    refresh(store, {"story": ["r8"], "new": [new("r8", "Поедет с Никой в Казань", kind="plan")]}, talk(*texts), start=NO_SCENE)
     assert [r.status for r in store.records(1)] == ["active"]
 
 
@@ -545,3 +555,27 @@ def test_labels_wrapped_in_answer_are_read(store):
     llm.scenes = {"answer": {"r1": "scene"}}
     assert asyncio.run(store.refresh(llm, 1, talk("завожу водовоз")))
     assert [r.status for r in store.records(1)] == ["story"]
+
+
+def test_a_lively_story_about_his_day_is_not_a_scene(store):
+    texts = [f"реплика {i}" for i in range(1, 9)]
+    answer = {"story": ["r3", "r4", "r5", "r6"], "new": [new("r5", "Эпилепсия, за руль нельзя", kind="health")]}
+    _, llm = refresh(store, answer, talk(*texts), start=NO_SCENE)
+    assert [r.status for r in store.records(1)] == ["active"] and llm.starts == 1
+    assert "в настоящей жизни этого не было" not in store.block(store.get(1), TODAY)
+
+
+def test_only_replies_after_the_scene_began_are_story(store):
+    texts = [f"реплика {i}" for i in range(1, 9)]
+    refresh(store, {"story": ["r2", "r3", "r4", "r5", "r6", "r7", "r8"],
+                    "new": [new("r2", "Аллергия на кошек", kind="health"), new("r8", "Ранен в плечо", kind="health")]},
+            talk(*texts), start='{"scenes": [{"place": "Вена", "from": "r5"}]}')
+    assert [r.status for r in store.records(1)] == ["active", "story"]
+
+
+def test_going_scene_is_not_asked_about_again_and_a_broken_start_answer_trusts_labels(store):
+    _, first = refresh(store, {"story": ["r1", "r2"], "new": [new("r2", "Плывёт на шхуне")]}, talk("a", "b"), start="не знаю")
+    _, second = refresh(store, {"story": ["r1"], "new": [new("r1", "Везёт бочки")]}, talk("c", start=3), start=NO_SCENE)
+    _, third = refresh(store, {"new": [new("r1", "Купил чай")]}, talk("d", start=30))
+    assert [r.status for r in store.records(1)] == ["story", "story", "active"]
+    assert (first.starts, second.starts, third.starts) == (1, 0, 0)
