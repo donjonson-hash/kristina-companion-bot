@@ -491,7 +491,8 @@ def test_clock_left_in_the_text_is_kept(store):
 def test_changed_scene_event_stays_in_the_scene(store):
     refresh(store, {"new": [new("r1", "Пароль от сейфа Омега", status="story")]}, talk("пароль Омега"))
     refresh(store, {"new": [], "old": {"m1": "outdated r1: пароль от сейфа Дельта"}}, talk("пароль теперь Дельта", start=5))
-    assert [(r.text, r.status) for r in store.records(1)] == [("Пароль от сейфа Омега", "outdated"), ("пароль от сейфа Дельта", "story")]
+    assert [(r.text, r.status) for r in store.records(1)] == [("Пароль от сейфа Омега", "story"), ("пароль от сейфа Дельта", "story")]
+    assert store.records(1)[0].replaced_by == 2
 
 
 def test_unlabelled_reply_keeps_the_scene_going_and_a_bad_answer_is_retried(store):
@@ -579,3 +580,63 @@ def test_going_scene_is_not_asked_about_again_and_a_broken_start_answer_trusts_l
     _, third = refresh(store, {"new": [new("r1", "Купил чай")]}, talk("d", start=30))
     assert [r.status for r in store.records(1)] == ["story", "story", "active"]
     assert (first.starts, second.starts, third.starts) == (1, 0, 0)
+
+
+def test_illness_is_never_story_when_no_scene_was_found(store):
+    refresh(store, {"new": [new("r1", "Эпилепсия, за руль нельзя", kind="health", status="story"),
+                            new("r1", "В их истории он капитан", kind="other", status="story")]}, talk("мне за руль нельзя, эпилепсия"))
+    assert [r.status for r in store.records(1)] == ["active", "story"]
+
+
+def test_bare_reply_number_is_still_inside_the_scene(store):
+    llm = FakeLLM({"lines": {"1": [{"about": "собеседник", "text": "Ранен в плечо", "kind": "health", "status": "active"}]}, "old": {}})
+    llm.scenes["r1"] = "scene"
+    assert asyncio.run(store.refresh(llm, 1, talk("пуля навылет")))
+    assert [r.status for r in store.records(1)] == ["story"]
+
+
+def test_core_quote_from_a_scene_says_so(store):
+    refresh(store, {"story": ["r1"], "new": [new("r1", "Пуля в бедре", kind="health"), new("r2", "Любит чай", kind="taste")]},
+            talk("пуля так и сидит", "люблю чай"))
+    assert store.stale_note(1) == "из общей придуманной истории" and store.stale_note(2) == ""
+
+
+def test_superseded_scene_event_stays_story(tmp_path):
+    path = str(tmp_path / "h.db")
+    journal(path, "плечо навылет", "плечо зажило")
+    store = RecordMemoryStore(path)
+    refresh(store, {"story": ["r1"], "new": [new("r1", "Ранен в плечо", kind="health")]}, talk("плечо навылет"))
+    refresh(store, {"story": ["r1"], "new": [new("r1", "Плечо зажило", kind="health", replaces=["m1"])]}, talk("плечо зажило", start=2))
+    assert [r.status for r in store.records(1)] == ["story", "story"] and store.records(1)[0].replaced_by == 2
+    assert store.stale_note(1) == "из общей придуманной истории"
+    assert "Больше не действует" not in store.block(store.get(1), TODAY)
+    assert "уже не так" not in str(store.quotes(store.get(1)))
+    _, llm = refresh(store, {"new": []}, talk("ок", start=3))
+    assert "Ранен в плечо" not in llm.requests[0][0][1]["content"]
+
+
+def scene_starts(tmp_path, gap_user, day):
+    """Сколько раз спросили о начале сцены, если между репликами прошло столько-то чужих сообщений и дней."""
+    from sqlite_util import managed_connection
+    path = str(tmp_path / "h.db")
+    journal(path, "плывём на шхуне")
+    with managed_connection(path) as db:
+        db.execute("UPDATE messages SET created_at='2026-11-02T15:00:00+00:00'")
+        for i in range(2, 30):
+            db.execute("INSERT INTO messages VALUES (?, ?, 'user', 'привет', '2026-11-02T15:00:00+00:00')", (i, gap_user))
+    store = RecordMemoryStore(path)
+    refresh(store, {"story": ["r1"], "new": [new("r1", "Плывёт на шхуне")]}, talk("плывём на шхуне"))
+    _, llm = refresh(store, {"story": ["r1"], "new": [new("r1", "Везёт бочки")]}, talk("везу бочки", start=30, day=day))
+    return llm.starts
+
+
+def test_other_people_do_not_interrupt_a_scene(tmp_path):
+    assert scene_starts(tmp_path, 2, "2026-11-02") == 0
+
+
+def test_scene_from_days_ago_is_confirmed_again(tmp_path):
+    assert scene_starts(tmp_path, 2, "2026-11-06") == 1
+
+
+def test_scene_left_many_messages_ago_is_confirmed_again(tmp_path):
+    assert scene_starts(tmp_path, 1, "2026-11-02") == 1

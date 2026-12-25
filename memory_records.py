@@ -47,7 +47,7 @@ MAX_QUOTES = 24
 QUOTE_CHARS = 200
 CONTEXT_MESSAGES = 6
 SCENE_TEXT_CHARS = 300
-SCENE_GAP = 6  # Через столько сообщений сцена ещё считается продолжающейся.
+SCENE_GAP = 6  # Через столько своих сообщений сцена ещё считается продолжающейся.
 TEXT_CHARS, ABOUT_CHARS, WHEN_CHARS, NOTE_CHARS, SCENE_CHARS = 160, 60, 60, 300, 240
 
 # ---------- даты ----------
@@ -384,7 +384,10 @@ class RecordMemoryStore(LongMemoryStore):
                 "ON n.id=r.replaced_by AND n.tg_user_id=r.tg_user_id "
                 "WHERE r.source_id=? AND r.status IN ('outdated','cancelled') ORDER BY r.id", (message_id,)).fetchall()
             unreal = conn.execute("SELECT 1 FROM memory_records WHERE source_id=? AND status='unreal'", (message_id,)).fetchone()
+            kinds = {str(row[0]) for row in conn.execute("SELECT status FROM memory_records WHERE source_id=?", (message_id,))}
         notes = []
+        if "story" in kinds and "active" not in kinds:
+            notes.append(_QUOTE_MARKS["story"])
         if joke := self._admitted(message_id):
             notes.append(f"сказано, возможно, не всерьёз, чуть позже: «{one_line(joke, QUOTE_CHARS)}»")
         elif unreal:
@@ -427,14 +430,24 @@ class RecordMemoryStore(LongMemoryStore):
             inside = label == "scene" if label in ("scene", "life") else inside
             if inside:
                 found.add(i)
-        start = int(messages[0][0])
-        going = any(r.status == "story" and r.source_id and start - r.source_id <= SCENE_GAP for r in memory.records)
-        if found and not going:
+        if found and not self._scene_going(uid, memory, messages[0]):
             # Живой рассказ о своём дне легко принять за сцену, а вместе с ним и болезнь за выдумку. Поэтому новую
             # сцену подтверждает второй вопрос: где они вдвоём и кого играют.
             began = await self._scene_start(llm, user)
             found = {i for i in found if began and i >= began}
         return found
+
+    def _scene_going(self, uid: int, memory: LongMemory, first: Sequence[Any]) -> bool:
+        """Была ли сцена в последних репликах этого же разговора. Номера сообщений общие на всех, поэтому смотрим свои."""
+        story = {r.source_id: r.said for r in memory.records if r.status == "story" and r.source_id}
+        start, today = int(first[0]), _said(first)
+        try:
+            with self._lock, self._connect() as conn:
+                last = {int(row[0]) for row in conn.execute(
+                    "SELECT id FROM messages WHERE tg_user_id=? AND id<? ORDER BY id DESC LIMIT ?", (uid, start, SCENE_GAP))}
+        except sqlite3.OperationalError:
+            last = set(range(start - SCENE_GAP, start))
+        return any((today - date.fromisoformat(story[i])).days <= 1 for i in last & story.keys())
 
     @staticmethod
     async def _scene_start(llm: Any, user: str) -> int:
@@ -467,7 +480,7 @@ class RecordMemoryStore(LongMemoryStore):
         known = [
             {"id": f"m{r.id}", "about": r.about, "text": r.text, **({"when": r.due or r.when_said} if r.due or r.when_said else {}),
              **({"status": r.status} if r.status != "active" else {})}
-            for r in _choose_apart([r for r in memory.records if r.status in STATUSES], " ".join(texts.values()), "",
+            for r in _choose_apart([r for r in memory.records if r.status in STATUSES and not r.replaced_by], " ".join(texts.values()), "",
                                    MAX_KNOWN, MAX_STORY_KNOWN)
         ]
         user = (
@@ -511,10 +524,12 @@ class RecordMemoryStore(LongMemoryStore):
         with self._lock, self._connect() as conn:
             if self._generation.get(uid, 0) != generation:
                 return False
-            live = {r.id: r for r in memory.records if r.status in STATUSES}
+            live = {r.id: r for r in memory.records if r.status in STATUSES and not r.replaced_by}
             known = frozenset(live)
 
             def close(old: Record, status: str, said: str, by: int = 0) -> None:
+                if old.status == "story":
+                    status = "story"  # «Уже не так» означало бы, что когда-то это было правдой.
                 conn.execute("UPDATE memory_records SET status=?, closed=?, replaced_by=? WHERE id=? AND tg_user_id=?",
                              (status, said, by, old.id, uid))
                 live.pop(old.id, None)
@@ -523,20 +538,21 @@ class RecordMemoryStore(LongMemoryStore):
             unmarked = dict(untrue)
             # Признание («да шучу») модель часто помечает само по себе: шутка была в одной из реплик перед ним.
             confessed = {i: str(untrue[f"r{i}"]) for i, m in enumerate(messages, 1) if f"r{i}" in untrue and _JOKE.search(str(m[2]))}
-            scenes = {f"r{i}" for i in inside}
             hers: set[int] = set()  # реплики Кристины, из которых поворот истории уже взят
             for item in _items(data["lines"]):
                 record = _parse(item, messages)
                 if record is None:
                     rejected += 1
                     continue
-                if record.status == "active" and str(item["src"]) in scenes:
+                number = next(iter(_ids([item["src"]], "r")), 0)
+                if record.status == "active" and number in inside:
                     record = replace(record, status="story")
+                elif record.status == "story" and not inside and record.kind in IMPORTANT:
+                    record = replace(record, status="active")  # Сцены не было: болезнь или утрату выдумкой не назовём.
                 if _source(item, messages)[1] != "user" and record.status in ("active", "story") and record.kind not in HER_KINDS:
                     if record.status != "story" or record.kind in ("taste", "relation") or record.source_id in hers:
                         continue
                     hers.add(record.source_id)
-                number = next(iter(_ids([item["src"]], "r")), 0)
                 jokes = [str(untrue.get(str(item["src"])) or ""), *(what for i, what in confessed.items() if number < i <= number + 4)]
                 if record.status in ("active", "story") and any(_related(what, record.text) for what in jokes):
                     record = replace(record, status="unreal")
@@ -578,7 +594,7 @@ class RecordMemoryStore(LongMemoryStore):
                 if source is None or source[1] != "user" or not _words(now):
                     rejected += 1  # Без реплики и нового состояния прежнему верим.
                     continue
-                if target.status == "active" and "r" + found[2].lstrip("r") in scenes:
+                if target.status == "active" and next(iter(_ids([found[2]], "r")), 0) in inside:
                     continue  # Сцена не меняет настоящую жизнь.
                 if _same_state(target.text, now):
                     continue  # «Теперь» то же, что и было.
