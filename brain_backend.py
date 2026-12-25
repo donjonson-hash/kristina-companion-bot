@@ -298,7 +298,10 @@ class CloudBrain:
             await self.client.set_character("__default__", sheet)
         except BrainValidationError as exc:
             # 1.19 и 1.20 поддерживают часы сцены, 1.18 только нейроны памяти.
-            optional = ("scene_clock", "memory_neurons", "memory_routing", "memory_coordinator", "memory_reappraisal")
+            optional = (
+                "scene_clock", "memory_neurons", "memory_routing", "memory_coordinator",
+                "memory_reappraisal", "memory_reflection",
+            )
             if not exc.detail.startswith("Unknown character fields:") or not any(
                 repr(field) in exc.detail for field in optional
             ):
@@ -313,6 +316,8 @@ class CloudBrain:
                 sheet.pop("memory_coordinator", None)
             if "memory_coordinator" not in sheet:
                 sheet.pop("memory_reappraisal", None)
+            if "memory_reappraisal" not in sheet:
+                sheet.pop("memory_reflection", None)
             if not sheet["governor_in_decisions"] and not sheet["governor_axes"]:
                 for field in ("governor_in_decisions", "governor_axes"):
                     if repr(field) in exc.detail:
