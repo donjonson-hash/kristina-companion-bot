@@ -118,6 +118,7 @@ MEMORY_NEURONS = os.getenv("COMPANION_MEMORY_NEURONS", "1").strip().lower() in (
 MEMORY_ROUTING = os.getenv("COMPANION_MEMORY_ROUTING", "1").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_COORDINATOR = os.getenv("COMPANION_MEMORY_COORDINATOR", "0").strip() == "1"
 MEMORY_REAPPRAISAL = os.getenv("COMPANION_MEMORY_REAPPRAISAL", "0").strip() == "1"
+MEMORY_REFLECTION = os.getenv("COMPANION_MEMORY_REFLECTION", "0").strip() == "1"
 OPENING_RECALL = MEMORY_NEURONS and os.getenv("COMPANION_OPENING_RECALL", "0").strip() == "1"
 # Ночью Кристина сама решает, меняют ли разговоры её мнения (night_opinions.py).
 # Пусто — выключено; номера Telegram через запятую — только для них; all — для всех.
@@ -351,6 +352,7 @@ def _derive_base_url(completions_url: str) -> str:
 
 def _build_companion_profile() -> PersonaProfile:
     coordinated = MEMORY_COORDINATOR and MEMORY_NEURONS and MEMORY_ROUTING
+    reappraisal = coordinated and MEMORY_REAPPRAISAL
     if isinstance(AI_COMPANION_PACK, PersonaProfile) and is_dataclass(AI_COMPANION_PACK):
         return replace(
             AI_COMPANION_PACK,
@@ -364,7 +366,8 @@ def _build_companion_profile() -> PersonaProfile:
             memory_neurons=MEMORY_NEURONS,
             memory_routing=MEMORY_NEURONS and MEMORY_ROUTING,
             memory_coordinator=coordinated,
-            memory_reappraisal=coordinated and MEMORY_REAPPRAISAL,
+            memory_reappraisal=reappraisal,
+            memory_reflection=reappraisal and MEMORY_REFLECTION,
             scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
         )
     return PersonaProfile(
@@ -377,7 +380,8 @@ def _build_companion_profile() -> PersonaProfile:
         memory_neurons=MEMORY_NEURONS,
         memory_routing=MEMORY_NEURONS and MEMORY_ROUTING,
         memory_coordinator=coordinated,
-        memory_reappraisal=coordinated and MEMORY_REAPPRAISAL,
+        memory_reappraisal=reappraisal,
+        memory_reflection=reappraisal and MEMORY_REFLECTION,
         scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
     )
 
