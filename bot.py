@@ -114,9 +114,6 @@ BRAIN_STATE_DB = os.getenv("COMPANION_BRAIN_DB", str(DATA_DIR / "companion_brain
 # Самообучение ядра: ответы на её первые сообщения — награда, ночью ядро само усыпляет её и
 # учится на ней (один сон за ночь; дневник снов берёт его отчёт). 1 — включено.
 ADAPTIVE_LEARNING = os.getenv("COMPANION_ADAPTIVE_LEARNING", "0").strip().lower() in ("1", "true", "yes", "on")
-# Ответ на её первое сообщение ждём столько часов. При 12 часах, как в ядре, за ответ часто
-# сходило сообщение человека о своём, и того, кто ей не отвечает, она не замечала.
-REPLY_WINDOW_HOURS = 3.0
 MEMORY_NEURONS = os.getenv("COMPANION_MEMORY_NEURONS", "1").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_ROUTING = os.getenv("COMPANION_MEMORY_ROUTING", "1").strip().lower() in ("1", "true", "yes", "on")
 OPENING_RECALL = MEMORY_NEURONS and os.getenv("COMPANION_OPENING_RECALL", "0").strip() == "1"
@@ -358,7 +355,6 @@ def _build_companion_profile() -> PersonaProfile:
             enable_slow_modes_in_decisions=True,
             language="ru",  # ядро 1.10+: строки состояния для LLM — по-русски
             adaptive_learning=ADAPTIVE_LEARNING,
-            learning_reply_window_hours=REPLY_WINDOW_HOURS,
             memory_neurons=MEMORY_NEURONS,
             memory_routing=MEMORY_NEURONS and MEMORY_ROUTING,
             scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
@@ -370,7 +366,6 @@ def _build_companion_profile() -> PersonaProfile:
         enable_slow_modes_in_decisions=True,
         language="ru",
         adaptive_learning=ADAPTIVE_LEARNING,
-        learning_reply_window_hours=REPLY_WINDOW_HOURS,
         memory_neurons=MEMORY_NEURONS,
         memory_routing=MEMORY_NEURONS and MEMORY_ROUTING,
         scene_clock=MEMORY_NEURONS and SCENE_CLOCK,

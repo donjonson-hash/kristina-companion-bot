@@ -181,28 +181,3 @@ def test_the_cloud_accepts_the_same_receipts() -> None:
             assert done["applied"] is True
 
     asyncio.run(run())
-
-
-@pytest.mark.parametrize(("hours", "outcome"), [(2, "replied"), (5, "ignored")])
-def test_her_profile_takes_only_an_early_message_for_an_answer(chat, hours, outcome) -> None:
-    """Сообщение о своём через полдня — не ответ на её первое сообщение."""
-    async def run() -> None:
-        async with chat:
-            window = chat.bot._build_companion_profile().learning_reply_window_hours
-            chat.engine.profile = replace(PROFILE, learning_reply_window_hours=window)
-            chat.engine._forget_characters()
-            assert await chat.tick() is True
-            chat.clock.advance(hours=hours)
-            result = await chat.user("e2", "warmth", 1.0)
-            assert result["learning_outcome"]["outcome"] == outcome
-
-    asyncio.run(run())
-
-
-def test_the_cloud_gets_her_reply_window(isolated_bot) -> None:  # noqa: F811
-    async def run() -> None:
-        async with cloud_brain(profile=isolated_bot._build_companion_profile()) as brain:
-            character = await brain.client.get_character("__default__")
-            assert character["effective"]["learning_reply_window_hours"] == 3.0
-
-    asyncio.run(run())
