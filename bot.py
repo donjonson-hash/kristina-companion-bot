@@ -63,10 +63,9 @@ from long_memory import (
     event_lines,
     event_phase,
     has_date_cue,
-    memory_block,
-    refresh_memory,
     upcoming_events,
 )
+from memory_records import RecordMemoryStore
 from sqlite_util import managed_connection
 from reply_behavior import Episode, ExperienceLog, Receipt, reply_messages
 from reply_pacing import DeliveryQueue, paced_delay_seconds, type_for
@@ -117,6 +116,17 @@ ADAPTIVE_LEARNING = os.getenv("COMPANION_ADAPTIVE_LEARNING", "0").strip().lower(
 MEMORY_NEURONS = os.getenv("COMPANION_MEMORY_NEURONS", "1").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_ROUTING = os.getenv("COMPANION_MEMORY_ROUTING", "1").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_COORDINATOR = os.getenv("COMPANION_MEMORY_COORDINATOR", "0").strip() == "1"
+MEMORY_REAPPRAISAL = os.getenv("COMPANION_MEMORY_REAPPRAISAL", "0").strip() == "1"
+MEMORY_REFLECTION = os.getenv("COMPANION_MEMORY_REFLECTION", "0").strip() == "1"
+MEMORY_REVISIT = os.getenv("COMPANION_MEMORY_REVISIT", "0").strip() == "1"
+MEMORY_DESIRE = os.getenv("COMPANION_MEMORY_DESIRE", "0").strip() == "1"
+MEMORY_PRIORITY = os.getenv("COMPANION_MEMORY_PRIORITY", "0").strip() == "1"
+MEMORY_CRITERIA = os.getenv("COMPANION_MEMORY_CRITERIA", "0").strip() == "1"
+MEMORY_PAUSE = os.getenv("COMPANION_MEMORY_PAUSE", "0").strip() == "1"
+MEMORY_TIMING = os.getenv("COMPANION_MEMORY_TIMING", "0").strip() == "1"
+MEMORY_HABIT = os.getenv("COMPANION_MEMORY_HABIT", "0").strip() == "1"
+MEMORY_PREFERENCE = os.getenv("COMPANION_MEMORY_PREFERENCE", "0").strip() == "1"
+MEMORY_VALUES = os.getenv("COMPANION_MEMORY_VALUES", "0").strip() == "1"
 OPENING_RECALL = MEMORY_NEURONS and os.getenv("COMPANION_OPENING_RECALL", "0").strip() == "1"
 # Ночью Кристина сама решает, меняют ли разговоры её мнения (night_opinions.py).
 # Пусто — выключено; номера Telegram через запятую — только для них; all — для всех.
@@ -149,6 +159,11 @@ PEOPLE_PATH = os.getenv("KRISTINA_PEOPLE_PATH", str(BASE_DIR / "kristina_people.
 LIFE_AUTOUPDATE = os.getenv("KRISTINA_LIFE_AUTOUPDATE", "1") == "1"
 # Через сколько новых сообщений обновлять память о собеседнике (0 — выключить долгую память).
 MEMORY_REFRESH_EVERY = int(os.getenv("MEMORY_REFRESH_EVERY", "20"))
+# Память отдельными записями с датой, источником и статусом (memory_records.py).
+MEMORY_RETRY_SECONDS = 300
+# Записи памяти: на больших пакетах модель пропускает большую часть сказанного, поэтому читаем понемногу.
+MEMORY_RECORD_BATCH, MEMORY_RECORD_BATCHES = 20, 5
+MEMORY_RECORDS = os.getenv("COMPANION_MEMORY_RECORDS", "0").strip() == "1"
 # Если в реплике прозвучала дата, память обновляется сразу, но не чаще раза в столько минут.
 MEMORY_DATE_REFRESH_MINUTES = int(os.getenv("MEMORY_DATE_REFRESH_MINUTES", "15"))
 # В день важного события собеседника Кристина может написать первой в эти часы по его времени.
@@ -186,6 +201,7 @@ USER_GATES = UserGates()
 ERASE_WAIT_SECONDS = 60.0
 _MEMORY_BUSY: set[int] = set()
 _MEMORY_DATE_REFRESHED: dict[int, float] = {}
+_MEMORY_FAILED: dict[int, tuple[int, float]] = {}  # подряд неудач и когда была последняя
 
 
 class PersistentChatHistory:
@@ -332,7 +348,9 @@ class PersistentChatHistory:
 
 
 HISTORY = PersistentChatHistory(CHAT_HISTORY_DB)
-MEMORY = LongMemoryStore(CHAT_HISTORY_DB)
+MEMORY = RecordMemoryStore(CHAT_HISTORY_DB) if MEMORY_RECORDS else LongMemoryStore(CHAT_HISTORY_DB)
+if isinstance(MEMORY, RecordMemoryStore):
+    HISTORY.neurons.stale_note = MEMORY.stale_note
 OPINIONS = night_opinions.OpinionStore(CHAT_HISTORY_DB, enabled=bool(NIGHT_OPINIONS.strip()))
 # Что уже сделано за сутки (текст Кристины, ночная консолидация) — переживает перезапуск.
 MARKS = DailyMarks(CHAT_HISTORY_DB)
@@ -349,6 +367,17 @@ def _derive_base_url(completions_url: str) -> str:
 
 
 def _build_companion_profile() -> PersonaProfile:
+    coordinated = MEMORY_COORDINATOR and MEMORY_NEURONS and MEMORY_ROUTING
+    reappraisal = coordinated and MEMORY_REAPPRAISAL
+    reflection = reappraisal and MEMORY_REFLECTION
+    revisit = reflection and MEMORY_REVISIT
+    desire = revisit and MEMORY_DESIRE
+    priority = desire and MEMORY_PRIORITY
+    criteria = priority and MEMORY_CRITERIA
+    pause = criteria and MEMORY_PAUSE
+    timing = pause and MEMORY_TIMING
+    habit = timing and MEMORY_HABIT
+    preference = habit and MEMORY_PREFERENCE
     if isinstance(AI_COMPANION_PACK, PersonaProfile) and is_dataclass(AI_COMPANION_PACK):
         return replace(
             AI_COMPANION_PACK,
@@ -361,7 +390,18 @@ def _build_companion_profile() -> PersonaProfile:
             adaptive_learning=ADAPTIVE_LEARNING,
             memory_neurons=MEMORY_NEURONS,
             memory_routing=MEMORY_NEURONS and MEMORY_ROUTING,
-            memory_coordinator=MEMORY_COORDINATOR and MEMORY_NEURONS and MEMORY_ROUTING,
+            memory_coordinator=coordinated,
+            memory_reappraisal=reappraisal,
+            memory_reflection=reflection,
+            memory_revisit=revisit,
+            memory_desire=desire,
+            memory_priority=priority,
+            memory_criteria=criteria,
+            memory_pause=pause,
+            memory_timing=timing,
+            memory_habit=habit,
+            memory_preference=preference,
+            memory_values=preference and MEMORY_VALUES,
             scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
         )
     return PersonaProfile(
@@ -373,7 +413,18 @@ def _build_companion_profile() -> PersonaProfile:
         adaptive_learning=ADAPTIVE_LEARNING,
         memory_neurons=MEMORY_NEURONS,
         memory_routing=MEMORY_NEURONS and MEMORY_ROUTING,
-        memory_coordinator=MEMORY_COORDINATOR and MEMORY_NEURONS and MEMORY_ROUTING,
+        memory_coordinator=coordinated,
+        memory_reappraisal=reappraisal,
+        memory_reflection=reflection,
+        memory_revisit=revisit,
+        memory_desire=desire,
+        memory_priority=priority,
+        memory_criteria=criteria,
+        memory_pause=pause,
+        memory_timing=timing,
+        memory_habit=habit,
+        memory_preference=preference,
+        memory_values=preference and MEMORY_VALUES,
         scene_clock=MEMORY_NEURONS and SCENE_CLOCK,
     )
 
@@ -431,12 +482,14 @@ async def _kristina_life() -> str:
     return life_block(BIOGRAPHY, draft_line, draft_day, PEOPLE, people_history)
 
 
-async def _persona_prompt(user_id: int, today: date | None = None, *, memory: LongMemory | None = None) -> str:
+async def _persona_prompt(
+    user_id: int, today: date | None = None, *, memory: LongMemory | None = None, about: str = "",
+) -> str:
     """Персона + биография и текст в работе + память о собеседнике (без блока состояния)."""
     life = await _kristina_life()
     stored = memory if memory is not None else MEMORY.get(user_id)
     live = HISTORY.scene_snapshot(user_id, stored)
-    return SFW_FLIRT_SYSTEM_PROMPT + life + memory_block(live, today) + _opinions_block(user_id)
+    return SFW_FLIRT_SYSTEM_PROMPT + life + MEMORY.block(live, today, about) + _opinions_block(user_id)
 
 
 def _opinions_block(user_id: int) -> str:
@@ -571,6 +624,9 @@ def _last_delivered_reply(user_id: int) -> int | None:
         return None
 
 
+_PRIVATE_MEMORY_FIELDS = frozenset({"desire", "priority"})
+
+
 async def _memory_context(
     user_id: int, *, tick: dict[str, Any] | None = None, incoming: tuple[int, str, str] | None = None,
 ) -> dict[str, object]:
@@ -586,6 +642,9 @@ async def _memory_context(
     try:
         scene = HISTORY.scene_snapshot(user_id, MEMORY.get(user_id)).continuity
         previous = (tick or {}).get("memory")
+        if previous and not _PRIVATE_MEMORY_FIELDS.isdisjoint(previous):
+            # Внутреннее решение остаётся в исходном такте. Проектору текста оно недоступно.
+            previous = {k: v for k, v in previous.items() if k not in _PRIVATE_MEMORY_FIELDS} or None
         labels: list[str] = []
         exclude = ""
         question = ""
@@ -601,7 +660,8 @@ async def _memory_context(
             if changed:
                 previous = None
             await HISTORY.neurons.retire(BRAIN, scope, user_id, event)
-        elif previous is None or previous["attention"]["mode"] == "idle":
+        elif previous is None or (previous["attention"]["mode"] == "idle" and "reappraisal" not in previous):
+            # При переосмыслении метки уже учтены до выбора. Сохраняем тот же снимок даже при пустой выдаче.
             recent = HISTORY.recent(user_id, limit=10)
             last = next((m["content"] for m in reversed(recent) if m["role"] == "user"), "")
             labels = cues(scope, last)
@@ -681,6 +741,9 @@ async def _refresh_long_memory(user_id: int, mentioned_date: bool = False) -> No
     """
     if MEMORY_REFRESH_EVERY <= 0 or APPRAISAL_LLM is None or user_id in _MEMORY_BUSY:
         return
+    failures, failed_at = _MEMORY_FAILED.get(user_id, (0, 0.0))
+    if failures and time.monotonic() - failed_at < MEMORY_RETRY_SECONDS:
+        return
     pending = HISTORY.since(user_id, MEMORY.get(user_id).covered_message_id)
     urgent = mentioned_date and (
         time.monotonic() - _MEMORY_DATE_REFRESHED.get(user_id, -1e9) >= MEMORY_DATE_REFRESH_MINUTES * 60
@@ -691,7 +754,19 @@ async def _refresh_long_memory(user_id: int, mentioned_date: bool = False) -> No
         _MEMORY_DATE_REFRESHED[user_id] = time.monotonic()
     _MEMORY_BUSY.add(user_id)
     try:
-        await refresh_memory(MEMORY, APPRAISAL_LLM, user_id, pending)
+        # После сбоя: пауза и пакет поменьше, чтобы не платить за тот же запрос на каждой реплике.
+        if not MEMORY_RECORDS:
+            await MEMORY.refresh(APPRAISAL_LLM, user_id, pending[:80])
+            return
+        for _ in range(MEMORY_RECORD_BATCHES):
+            if not await MEMORY.refresh(APPRAISAL_LLM, user_id, pending[:max(10, MEMORY_RECORD_BATCH >> failures)]):
+                _MEMORY_FAILED[user_id] = (failures + 1, time.monotonic())
+                return
+            _MEMORY_FAILED.pop(user_id, None)
+            failures = 0
+            pending = HISTORY.since(user_id, MEMORY.get(user_id).covered_message_id)
+            if not pending or (len(pending) < MEMORY_REFRESH_EVERY and not urgent):
+                return
     finally:
         _MEMORY_BUSY.discard(user_id)
 
@@ -1011,12 +1086,18 @@ async def _send_proactive_if_due(application: Application, user_id: int, recent:
     if BRAIN is None:
         return False
     scope_id = f"companion:{hash_telegram_user(user_id)}"
+    # Одно обращение к ядру. Используем эффективный профиль после согласования с облаком.
+    labels = None
+    if getattr(getattr(BRAIN, "profile", None), "memory_reappraisal", False):
+        last = next((m["content"] for m in reversed(recent) if m.get("role") == "user"), "")
+        labels = cues(scope_id, last)
     # Слот (суточный лимит и кулдаун) занимается до генерации: см. claim_proactive_slot.
     tick = await claim_proactive_slot(
         BRAIN,
         scope_id,
         silence_hours=HISTORY.hours_since_last_user_message(user_id),
         min_silence_hours=PROACTIVE_MIN_SILENCE_HOURS,
+        memory_cues=labels,
     )
     if tick is None:
         return False
@@ -1248,11 +1329,13 @@ async def generate_reply(
             logger.exception("BrainEngine world context failed for scope=%s", scope_id)
     thought = await _thought_line(scope_id, focus)
     today = _user_today(world_ctx)
+    if isinstance(MEMORY, RecordMemoryStore):
+        recollection = {**recollection, **MEMORY.quotes(memory, spoken)}
     brain_block = _format_brain_context(
         ingest_res, world_ctx, counterpart, tuple(event_lines(memory, today, _user_now(world_ctx))), user_id=user_id,
     )
     messages = reply_messages(
-        await _persona_prompt(user_id, today, memory=memory) + brain_block,
+        await _persona_prompt(user_id, today, memory=memory, about=spoken) + brain_block,
         recent_history, text, focus, thought, recollection=recollection,
     )
     reply = await _call_llm(messages, max_tokens=2500)
