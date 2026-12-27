@@ -547,12 +547,21 @@ class EntitlementStore:
             ).fetchone()
             if not row:
                 return False, ("Токен активации не найден. Проверь ссылку из письма или напиши в поддержку." if lang == "ru" else "Activation token not found. Please check your link or contact support.")
-            if row["token_redeemed"] == 1:
-                if row["tg_user_id"] == tg_user_id:
-                    return True, ("Твоя Pro-подписка уже активна!" if lang == "ru" else "Your Kristina Pro subscription is already active! ✨")
-                return False, ("Эта ссылка активации уже была использована." if lang == "ru" else "This activation link has already been used.")
+            if row["token_redeemed"] == 1 and row["tg_user_id"] != tg_user_id:
+                return False, (
+                    "Эта ссылка активации уже была использована."
+                    if lang == "ru" else "This activation link has already been used."
+                )
             if row["status"] != "active" or row["expires_at"] <= now:
-                return False, ("Срок действия этой подписки уже истёк." if lang == "ru" else "This subscription has expired.")
+                return False, (
+                    "Подписка по этой ссылке больше неактивна."
+                    if lang == "ru" else "The subscription for this link is inactive."
+                )
+            if row["token_redeemed"] == 1:
+                return True, (
+                    "Твоя Pro-подписка уже активна!"
+                    if lang == "ru" else "Your Kristina Pro subscription is already active! ✨"
+                )
 
             conn.execute(
                 """
