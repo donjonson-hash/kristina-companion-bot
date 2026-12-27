@@ -300,7 +300,9 @@ class CloudBrain:
             # 1.19 и 1.20 поддерживают часы сцены, 1.18 только нейроны памяти.
             optional = (
                 "scene_clock", "memory_neurons", "memory_routing", "memory_coordinator",
-                "memory_reappraisal", "memory_reflection", "memory_revisit", "memory_desire", "memory_priority",
+                "memory_reappraisal", "memory_reflection", "memory_revisit", "memory_desire",
+                "memory_priority", "memory_criteria", "memory_pause", "memory_timing", "memory_habit",
+                "memory_preference", "memory_values",
             )
             if not exc.detail.startswith("Unknown character fields:") or not any(
                 repr(field) in exc.detail for field in optional
@@ -324,6 +326,18 @@ class CloudBrain:
                 sheet.pop("memory_desire", None)
             if "memory_desire" not in sheet:
                 sheet.pop("memory_priority", None)
+            if "memory_priority" not in sheet:
+                sheet.pop("memory_criteria", None)
+            if "memory_criteria" not in sheet:
+                sheet.pop("memory_pause", None)
+            if "memory_pause" not in sheet:
+                sheet.pop("memory_timing", None)
+            if "memory_timing" not in sheet:
+                sheet.pop("memory_habit", None)
+            if "memory_habit" not in sheet:
+                sheet.pop("memory_preference", None)
+            if "memory_preference" not in sheet:
+                sheet.pop("memory_values", None)
             if not sheet["governor_in_decisions"] and not sheet["governor_axes"]:
                 for field in ("governor_in_decisions", "governor_axes"):
                     if repr(field) in exc.detail:
