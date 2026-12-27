@@ -474,6 +474,9 @@ async def claim_proactive_slot(
     выполняется без захвата слота: состояние живёт, но сообщение не уходит.
     """
     ready = silence_hours is not None and silence_hours >= min_silence_hours
+    # Пока контакт ещё не разрешён, ядро может само выбрать эпизод без подсказки из переписки.
+    if not ready and getattr(getattr(brain, "profile", None), "memory_revisit", False):
+        memory_cues = None
     # None сохраняет прежний контракт. Пустой список означает включённый режим без совпадений.
     fields = {"memory_cues": memory_cues} if memory_cues is not None else {}
     tick = await brain.heartbeat_tick(scope_id=scope_id, commit_proactive_send=ready, **fields)
