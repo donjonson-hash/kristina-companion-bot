@@ -153,10 +153,11 @@ class LongMemory:
     scene: str = ""
     story_events: tuple[StoryEvent, ...] = ()
     continuity: SceneContinuity = SceneContinuity()
+    records: tuple[Any, ...] = ()  # записи memory_records.Record, если они включены
 
     @property
     def is_empty(self) -> bool:
-        return (not self.facts and not self.summary and not self.events and not self.scene
+        return (not self.records and not self.facts and not self.summary and not self.events and not self.scene
                 and not self.story_events and not self.continuity.facts())
 
 
@@ -415,6 +416,18 @@ class LongMemoryStore:
         with self._lock, self._connect() as conn:
             self._generation[tg_user_id] = self._generation.get(tg_user_id, 0) + 1
             conn.execute("DELETE FROM user_memory WHERE tg_user_id = ?", (tg_user_id,))
+            # Записи стираем, даже если они сейчас выключены.
+            for table in ("memory_records", "memory_record_state"):
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                    conn.execute(f"DELETE FROM {table} WHERE tg_user_id = ?", (tg_user_id,))
+
+    async def refresh(
+        self, llm: Any, tg_user_id: int, new_messages: Sequence[Sequence[Any]], today: date | None = None,
+    ) -> bool:
+        return await refresh_memory(self, llm, tg_user_id, new_messages, today)
+
+    def block(self, memory: LongMemory, today: date | None = None, about: str = "") -> str:
+        return memory_block(memory, today)
 
 
 def _message_entry(message: Sequence[Any]) -> dict[str, str]:
