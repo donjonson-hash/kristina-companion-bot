@@ -66,8 +66,12 @@ class Chat:
     async def contact(self):
         return await self.engine.store.get_proactive_contact(self.scope)
 
+    async def learning_status(self) -> dict:
+        return await self.engine.get_learning_status(self.scope)
+
     async def rewards(self) -> int:
-        return (await self.engine.get_learning_status(self.scope))["pending_outcomes"]
+        """Сколько наград накоплено за ответы собеседника. Их быть не должно."""
+        return (await self.learning_status())["pending_outcomes"]
 
 
 @pytest.fixture
@@ -75,7 +79,14 @@ def chat(isolated_bot, tmp_path):  # noqa: F811
     return Chat(isolated_bot, tmp_path)
 
 
-def test_a_delivered_message_is_confirmed_and_the_reply_teaches(chat) -> None:
+def test_a_delivered_message_is_confirmed_and_the_reply_is_noted_not_rewarded(chat) -> None:
+    """Доставка подтверждается, ответ собеседника отмечается — но наградой не становится.
+
+    Основа проекта: его ответ не награда. Раньше тёплый быстрый ответ на её сообщение давал
+    награду, награды копились и двигали её инициативу. Ядро больше так не делает: подтверждённая
+    доставка открывает окно наблюдения, первый ответ в нём даёт `replied`, и это факт о
+    расписании, а не свидетельство одобрения.
+    """
     async def run() -> None:
         async with chat:
             assert await chat.tick() is True
@@ -83,7 +94,14 @@ def test_a_delivered_message_is_confirmed_and_the_reply_teaches(chat) -> None:
             assert contact.status == "delivered" and contact.delivery_id == f"tg:{UID}:501"
             chat.clock.advance(minutes=20)
             await chat.user("e2", "warmth", 1.0)
-            assert await chat.rewards() == 1
+            # Награды нет — и это проверка принципа, а не ослабление проверки.
+            assert await chat.rewards() == 0
+            status = await chat.learning_status()
+            assert status["pending_reward_mean"] == 0.0
+            assert status["pending_outcomes"] == 0
+            assert status["recent_outcomes"], "наблюдение о контакте должно быть записано"
+            last = status["recent_outcomes"][-1]
+            assert last["outcome"] == "replied" and last["reward"] == 0.0
 
     asyncio.run(run())
 

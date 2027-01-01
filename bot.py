@@ -110,8 +110,9 @@ LLM_MODEL = os.getenv("LLM_MODEL", "google/gemini-3.8-flash")
 APPRAISAL_LLM_MODEL = os.getenv("APPRAISAL_LLM_MODEL", "openai/gpt-4o-mini")
 HISTORY_MAX_TURNS = int(os.getenv("HISTORY_MAX_TURNS", "20"))
 BRAIN_STATE_DB = os.getenv("COMPANION_BRAIN_DB", str(DATA_DIR / "companion_brain_state.db"))
-# Самообучение ядра: ответы на её первые сообщения — награда, ночью ядро само усыпляет её и
-# учится на ней (один сон за ночь; дневник снов берёт его отчёт). 1 — включено.
+# Наблюдения о контакте и ночной сон ядра. Ответ собеседника, его скорость и тон, а также
+# молчание наградой или штрафом не являются: ядро их только отмечает. Ночью ядро само усыпляет
+# её и готовит сновидения (один сон за ночь; дневник снов берёт его отчёт). 1 — включено.
 ADAPTIVE_LEARNING = os.getenv("COMPANION_ADAPTIVE_LEARNING", "0").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_NEURONS = os.getenv("COMPANION_MEMORY_NEURONS", "1").strip().lower() in ("1", "true", "yes", "on")
 MEMORY_ROUTING = os.getenv("COMPANION_MEMORY_ROUTING", "1").strip().lower() in ("1", "true", "yes", "on")
@@ -546,8 +547,8 @@ def _save_sleep_report(scope_id: str, report: dict[str, Any]) -> None:
 async def _consolidate_once_today(scope_id: str) -> None:
     """Ночная консолидация — не чаще раза в сутки, даже если бот перезапускали.
 
-    С самообучением её проводит ядро само (в тихие часы, с наградой за ответы на её первые
-    сообщения); второй сон за ночь здесь не запускается, отчёт приходит в _save_sleep_report.
+    С адаптивным режимом её проводит ядро само в тихие часы; второй сон за ночь здесь не
+    запускается, отчёт приходит в _save_sleep_report.
     """
     if BRAIN is None or ADAPTIVE_LEARNING or MARKS.done(sleep_key(scope_id), utc_day()):
         return
@@ -1199,14 +1200,19 @@ async def proactive_check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 def _learning_line(tick: Mapping[str, Any]) -> str:
-    """Самообучение в тике: множитель желания писать первой и последний исход."""
+    """Состояние обучения в тике: включено ли и что ядро наблюдает.
+
+    Ответ собеседника, его скорость и тон, а также молчание — наблюдение о расписании, а не
+    оценка человека. Награда за ответ не начисляется, поэтому здесь нет числа: раньше строка
+    показывала `reward` со знаком, и это читалось как оценка собеседника.
+    """
     learning = tick.get("learning") if isinstance(tick, Mapping) else None
     if not isinstance(learning, Mapping) or not learning.get("enabled"):
         return "выкл"
-    parts = [f"множитель {float(learning.get('outreach_multiplier', 1.0)):.3f}"]
+    parts = ["наблюдения о контакте"]
     outcome = learning.get("outcome")
     if isinstance(outcome, Mapping) and outcome.get("outcome"):
-        parts.append(f"исход {outcome.get('outcome')} {float(outcome.get('reward', 0.0)):+.2f}")
+        parts.append(f"последнее: {outcome.get('outcome')} (не оценка)")
     return ", ".join(parts)
 
 

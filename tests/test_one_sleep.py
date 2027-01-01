@@ -67,7 +67,9 @@ def test_the_core_puts_her_to_sleep_once_a_night_and_hands_the_report_to_the_bot
             s.clock.set_utc(NIGHT)
             night = await s.brain.heartbeat_tick(scope_id=SCOPE)
             assert night["learning"]["auto_sleep"]["ran"] is True
-            assert night["learning"]["auto_sleep"]["reward_signal"] > 0.5
+            # Сон идёт, но социальных оценок в нём нет: ответ собеседника не награда, и его
+            # тон не определяет, насколько хорошо она выспится. Принцип проекта, а не ослабление.
+            assert night["learning"]["auto_sleep"]["reward_signal"] == 0.0
             assert [scope for scope, _ in s.saved] == [SCOPE]
             assert s.saved[0][1]["dream_seed"] is not None  # материал для дневника снов
 
