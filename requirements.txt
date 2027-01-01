@@ -6,7 +6,12 @@ aiosqlite>=0.20.0
 fastapi>=0.115.0
 uvicorn>=0.30.0
 edge-tts>=6.1.12
-kristina-brain-core @ git+https://github.com/donjonson-hash/kristina-brain-core.git@4b6f344aecd461141ceb6d4bd9f0983f2838af3d
+kristina-brain-core @ git+https://github.com/donjonson-hash/kristina-brain-core.git@b9279d75f5bd40b267ca64ae0efde0674a09ca2a
+# Ядро поднято с 4b6f344 (28.12.2026) на b9279d7 — это origin/main на 01.01.2027,
+# зафиксированный конкретным хешем для воспроизводимости, а не плавающей ссылкой на ветку.
+# Причина: принцип проекта «его ответ не награда» живёт в ядре, и на 4b6f344 три
+# переписанных теста бота красные (reward_signal в авто-сне 0.9861 вместо 0.0).
+# b9279d7 приносит и 22 перенесённых механизма исследовательской линии (PR #184).
 # Клиент облака BrainEngine для COMPANION_BRAIN_BACKEND=cloud (ADR-0005)
 # Зафиксирован до появления публичных методов памяти. Адаптер использует транспорт этой версии.
 brainengine-sdk==0.6.1
